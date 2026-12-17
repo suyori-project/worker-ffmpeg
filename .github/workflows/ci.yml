@@ -1,0 +1,14 @@
+name: FFmpeg Transform Worker CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  rust:
+    uses: suyori-project/.github/.github/workflows/reusable-rust.yml@main
+
+  hygiene:
+    uses: suyori-project/.github/.github/workflows/reusable-public-hygiene.yml@main

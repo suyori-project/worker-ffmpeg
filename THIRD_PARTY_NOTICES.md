@@ -1,0 +1,21 @@
+# Third-Party Notices
+
+`suyori-project/worker-ffmpeg` is licensed under `AGPL-3.0-or-later`.
+
+## Rust Dependencies
+
+Key direct Rust dependencies (audited via `deny.toml` and `cargo-deny` in CI):
+- `suyori-contracts`, `suyori-plugin-sdk` (`MIT OR Apache-2.0`) — Suyori ConnectRPC v1 contracts and plugin runtime SDK
+- `tokio`, `tracing`, `tracing-subscriber` (`MIT`) — Async runtime, process management, and structured logging
+- `thiserror`, `url`, `uuid` (`MIT OR Apache-2.0`) — Typed errors, URL validation, and UUIDv7 session identifiers
+
+## External FFmpeg Binary Build-Flag Audit Requirement
+
+`suyori-worker-ffmpeg` does not statically or dynamically link FFmpeg libraries (`libavcodec`, `libavformat`, `libavutil`); it spawns an external `ffmpeg` executable configured by `FFMPEG_BIN`.
+
+Because FFmpeg's effective license depends on the compile-time flags used to build the distributed binary (per Suyori licensing policy / ADR-0010):
+- An LGPL FFmpeg build (`LGPL-2.1-or-later` or `LGPL-3.0-or-later`) excludes `--enable-gpl` and `--enable-nonfree`.
+- A GPL FFmpeg build (`--enable-gpl`, e.g. with `libx264`) is governed by `GPL-2.0-or-later` or `GPL-3.0-or-later` (with `--enable-version3`).
+- Builds compiled with `--enable-nonfree` are **unredistributable** and must not be shipped in container images or release artifacts.
+
+Before distributing any container image or binary bundle that includes `ffmpeg`, operators and release engineers must inspect `ffmpeg -buildconf` and `ffmpeg -L`, verify no `--enable-nonfree` components are linked, preserve FFmpeg's copyright and license texts, and provide corresponding source offers where required by the applicable GPL/LGPL terms.
