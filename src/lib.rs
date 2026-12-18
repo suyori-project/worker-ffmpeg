@@ -760,10 +760,41 @@ impl PluginLifecycle for WorkerFfmpegPlugin {
 
         let report = if let Err(err) = self.inner.config.validate() {
             HealthReport::unhealthy(format!("invalid worker configuration: {err}"))
-        } else if active >= max as usize {
-            HealthReport::degraded("worker at maximum concurrent transform session capacity")
+        } else if !self.inner.config.spawn_processes {
+            HealthReport::degraded(
+                "worker running in dry-run planning mode; ffmpeg process spawning is disabled",
+            )
         } else {
-            HealthReport::healthy("ffmpeg playback transform worker ready")
+            let ffmpeg_check = Command::new(&self.inner.config.ffmpeg_bin)
+                .arg("-version")
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await;
+            match ffmpeg_check {
+                Ok(status) if status.success() => {
+                    if let Err(err) = std::fs::create_dir_all(&self.inner.config.work_dir) {
+                        HealthReport::unhealthy(format!(
+                            "work_dir `{}` is not writable: {err}",
+                            self.inner.config.work_dir.display()
+                        ))
+                    } else if active >= max as usize {
+                        HealthReport::degraded(
+                            "worker at maximum concurrent transform session capacity",
+                        )
+                    } else {
+                        HealthReport::healthy("ffmpeg binary verified and worker ready")
+                    }
+                }
+                Ok(status) => HealthReport::unhealthy(format!(
+                    "ffmpeg binary `{}` exited with status {status}",
+                    self.inner.config.ffmpeg_bin
+                )),
+                Err(err) => HealthReport::unhealthy(format!(
+                    "ffmpeg binary `{}` unavailable: {err}",
+                    self.inner.config.ffmpeg_bin
+                )),
+            }
         };
 
         report
