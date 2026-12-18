@@ -693,3 +693,45 @@ async fn spawn_mode_reports_unavailable_and_cleans_up_on_missing_ffmpeg_binary()
         "failed session dir must be cleaned up"
     );
 }
+
+#[tokio::test]
+async fn health_check_fails_closed_when_ffmpeg_missing_and_degrades_in_dry_run() {
+    use suyori_contracts::suyori::common::v1::HealthState;
+    use suyori_contracts::suyori::plugin::v1::HealthCheckRequest;
+
+    let dry_transport = ServiceTransport::new(ConnectRpcService::new(build_router(
+        WorkerFfmpegConfig::dry_run(),
+    )));
+    let base_uri: Uri = "http://localhost".parse().expect("valid URI");
+    let cfg = ClientConfig::new(base_uri.clone()).with_protocol(Protocol::Connect);
+    let dry_health = PluginServiceClient::new(dry_transport, cfg.clone())
+        .health_check(HealthCheckRequest::default())
+        .await
+        .expect("dry-run health check")
+        .into_view()
+        .to_owned_message();
+    assert_eq!(
+        dry_health.state,
+        EnumValue::from(HealthState::HEALTH_STATE_DEGRADED)
+    );
+
+    let tmp = tempfile::tempdir().expect("temp dir");
+    let missing_cfg = WorkerFfmpegConfig {
+        ffmpeg_bin: "definitely-nonexistent-ffmpeg-binary-suyori-test".into(),
+        work_dir: tmp.path().to_path_buf(),
+        spawn_processes: true,
+        ..WorkerFfmpegConfig::default()
+    };
+    let missing_transport =
+        ServiceTransport::new(ConnectRpcService::new(build_router(missing_cfg)));
+    let missing_health = PluginServiceClient::new(missing_transport, cfg)
+        .health_check(HealthCheckRequest::default())
+        .await
+        .expect("missing-ffmpeg health check")
+        .into_view()
+        .to_owned_message();
+    assert_eq!(
+        missing_health.state,
+        EnumValue::from(HealthState::HEALTH_STATE_UNHEALTHY)
+    );
+}
