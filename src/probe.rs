@@ -5,19 +5,28 @@ use std::process::Stdio;
 use serde::Deserialize;
 use suyori_contracts::connectrpc::ConnectError;
 use suyori_contracts::suyori::common::v1::HdrProfile;
-use suyori_contracts::suyori::plugin::v1::MediaStreamDescriptor;
+use suyori_contracts::suyori::plugin::v1::{ChapterMark, MediaStreamDescriptor};
 use tokio::{io::AsyncReadExt, process::Command};
 
 use crate::{WorkerFfmpegConfig, command::input_args};
 
 const MAX_METADATA_BYTES: u64 = 1 << 20;
-const FIELDS: &str = "stream=index,codec_type,codec_name,width,height,color_transfer,channels:stream_disposition=attached_pic";
+const FIELDS: &str = concat!(
+    "stream=index,codec_type,codec_name,width,height,color_transfer,channels,extradata_size",
+    ":stream_disposition=attached_pic,forced,hearing_impaired",
+    ":stream_tags=language,title,mimetype:format=duration",
+    ":chapter=start_time,end_time:chapter_tags=title",
+);
 
 #[derive(Deserialize)]
 pub(crate) struct Probe {
     pub streams: Vec<Stream>,
     #[serde(default)]
     packets: Vec<Packet>,
+    #[serde(default)]
+    chapters: Vec<Chapter>,
+    #[serde(default)]
+    format: Format,
 }
 
 #[derive(Deserialize, Default)]
@@ -30,13 +39,39 @@ pub(crate) struct Stream {
     height: u32,
     color_transfer: String,
     pub channels: u32,
-    disposition: Disposition,
+    pub disposition: Disposition,
+    pub tags: Tags,
+    pub extradata_size: u64,
 }
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
-struct Disposition {
+pub(crate) struct Disposition {
     attached_pic: u32,
+    pub forced: u32,
+    pub hearing_impaired: u32,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct Tags {
+    pub language: String,
+    pub title: String,
+    pub mimetype: String,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Chapter {
+    tags: Tags,
+    start_time: String,
+    end_time: String,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Format {
+    duration: String,
 }
 
 #[derive(Deserialize)]
@@ -114,6 +149,37 @@ impl Probe {
             .map_err(|_| ConnectError::data_loss("invalid media metadata"))
     }
 
+    pub fn duration(&self, offset: f64) -> Option<f64> {
+        self.format
+            .duration
+            .parse::<f64>()
+            .ok()
+            .map(|n| n - offset)
+            .filter(|n| n.is_finite() && *n > 0.0 && *n <= 604800.0)
+    }
+
+    pub fn chapters(&self, offset: f64) -> Vec<ChapterMark> {
+        let mut chapters: Vec<_> = self
+            .chapters
+            .iter()
+            .filter_map(|chapter| {
+                let start = chapter.start_time.parse::<f64>().ok()? - offset;
+                let end = chapter.end_time.parse::<f64>().ok()? - offset;
+                if !start.is_finite() || !end.is_finite() || end <= start.max(0.0) {
+                    return None;
+                }
+                Some(ChapterMark {
+                    title: chapter.tags.title.chars().take(256).collect(),
+                    start_seconds: start.max(0.0),
+                    end_seconds: end,
+                    ..Default::default()
+                })
+            })
+            .collect();
+        chapters.sort_by(|a, b| a.start_seconds.total_cmp(&b.start_seconds));
+        chapters
+    }
+
     fn video(&self) -> Result<&Stream, ConnectError> {
         self.streams
             .iter()
@@ -150,5 +216,34 @@ impl Probe {
             hdr_profile: hdr.into(),
             ..Default::default()
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filters_invalid_chapters_sorts_and_clips_the_remaining_timeline() {
+        let probe: Probe = serde_json::from_str(
+            r#"{
+          "streams": [], "format":{"duration":"12.5"},
+          "chapters":[
+            {"start_time":"7","end_time":"10","tags":{"title":"Ending"}},
+            {"start_time":"0","end_time":"2"},
+            {"start_time":"NaN","end_time":"9"},
+            {"start_time":"7","end_time":"Inf"},
+            {"start_time":"3","end_time":"7","tags":{"title":"Body"}}
+          ]
+        }"#,
+        )
+        .unwrap();
+        let marks = probe.chapters(4.0);
+        assert_eq!(marks.len(), 2);
+        assert_eq!(marks[0].title, "Body");
+        assert_eq!((marks[0].start_seconds, marks[0].end_seconds), (0.0, 3.0));
+        assert_eq!(marks[1].title, "Ending");
+        assert_eq!(probe.duration(4.0), Some(8.5));
+        assert_eq!(probe.duration(13.0), None);
     }
 }

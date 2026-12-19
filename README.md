@@ -30,11 +30,21 @@ The Linux image includes FFmpeg, Intel media drivers and Mesa VA-API drivers. Ha
 
 The worker probes actual source tracks and checks the output for video packets. It selects the first video and audio tracks. It serves completed fragmented MP4, Matroska or WebM files with HTTP range support. File startup includes time to produce the complete file, so set the core plugin timeout accordingly. Clients that support HLS can advertise `hls` for progressive H.264 video transcodes. A playable playlist and first segment must exist before the session is returned.
 
-Matroska output can copy subtitles, attachments and chapters. A policy requiring ASS preservation rejects incompatible output while [embedded subtitle extraction](https://github.com/suyori-project/worker-ffmpeg/issues/4) is pending. HDR re-encoding is refused when metadata preservation is required.
+HDR re-encoding is refused when metadata preservation is required. Clients should advertise the codecs their installed decoder actually supports.
+
+## Subtitles, chapters and previews
+
+Set `client.subtitle_formats` to the supported values (`ass`, `ssa`, `webvtt` or `vtt`). The session response includes matching tracks in `embedded_subtitles`. Fetch each track's `url` and load its `font_urls` in the subtitle renderer. A policy requiring ASS preservation rejects non-Matroska output if the player cannot use styled subtitles. A transform with requested sidecars waits for the complete cues before publishing the session, including when the target is HLS.
+
+The worker extracts up to 16 subtitle tracks (4 MiB each) and 32 attached TrueType or OpenType fonts (8 MiB each, 32 MiB combined) into the private session directory. Exceeding these limits fails the start. Matroska output can also retain the original embedded tracks.
+
+The `chapters` list uses seconds from the requested start position. For inputs with a known duration of at most seven days, `trickplay` describes a JPEG sheet and a WebVTT index. Request either URL to start rendering. Simultaneous requests share one job. Each cue references a tile relative to the index URL. A request still waiting after 20 seconds receives HTTP 503 with `Retry-After`. The rendering budget is 120 seconds.
+
+These assets use the same signed path and lifetime as the video. Stopping the transform cancels pending work, revokes all URLs and deletes the session files.
 
 ## Verification
 
-Run the Rust checks in the project toolchain. The container test also requires Docker, Python 3 and FFmpeg with the x264 encoder. Set `CONTAINER_ENGINE=podman` for Podman.
+Run the Rust checks in the project toolchain. The container test also requires Docker, Python 3, FFmpeg with x264 and libass, and Fontconfig with DejaVu Sans and an OpenType font (for example, Debian’s `fonts-freefont-otf`). Set `CONTAINER_ENGINE=podman` for Podman.
 
 ```bash
 cargo fmt --all -- --check
@@ -45,4 +55,4 @@ docker build -t suyori-worker:test .
 python3 tests/container.py
 ```
 
-The container test uses a separate HTTP origin, exercises the SDK over ConnectRPC and decodes generated media after seeking. It verifies URL revocation, capacity, expiry, restart and cleanup. Hardware encoders need separate testing on a host with the corresponding device.
+The container test uses a separate HTTP origin, exercises the SDK over ConnectRPC and decodes generated media after seeking. It compares libass-rendered pixels, extracted font bytes, chapter offsets and decoded preview tiles. It also verifies URL revocation, capacity, expiry, restart and cleanup. Hardware encoders need separate testing on a host with the corresponding device.

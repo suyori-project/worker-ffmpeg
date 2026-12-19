@@ -18,7 +18,7 @@ use tower_http::{
 };
 use tower_service::Service;
 
-use crate::WorkerFfmpegPlugin;
+use crate::{WorkerFfmpegPlugin, trickplay::Preview};
 
 type Signature = Hmac<Sha256>;
 
@@ -38,7 +38,12 @@ impl WorkerFfmpegPlugin {
         ))
     }
 
-    async fn asset(&self, id: &str, tag: &str, filename: &str) -> Option<(PathBuf, &'static str)> {
+    async fn asset(
+        &self,
+        id: &str,
+        tag: &str,
+        filename: &str,
+    ) -> Option<(PathBuf, &'static str, Option<Preview>, Instant)> {
         let signature = hex::decode(tag).ok()?;
         self.sign(id).ok()?.verify_slice(&signature).ok()?;
         let sessions = self.inner.sessions.lock().await;
@@ -46,8 +51,17 @@ impl WorkerFfmpegPlugin {
         if session.expires <= Instant::now() {
             return None;
         }
-        let mime = session.content_type(filename)?;
-        Some((session.dir.path().join(filename), mime))
+        let (mime, preview) = if let Some(mime) = Preview::mime(filename) {
+            (mime, Some(session.preview.clone()?))
+        } else {
+            (session.content_type(filename)?, None)
+        };
+        Some((
+            session.dir.path().join(filename),
+            mime,
+            preview,
+            session.expires,
+        ))
     }
 
     pub(crate) fn media_router(&self) -> Router {
@@ -58,7 +72,7 @@ impl WorkerFfmpegPlugin {
                     .allow_origin(Any)
                     .allow_methods([Method::GET, Method::HEAD])
                     .allow_headers([RANGE, IF_RANGE])
-                    .expose_headers([ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE]),
+                    .expose_headers([ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, RETRY_AFTER]),
             )
             .with_state(self.clone())
     }
@@ -69,10 +83,22 @@ async fn serve_asset(
     Path((id, tag, file)): Path<(String, String, String)>,
     request: Request,
 ) -> Result<Response, StatusCode> {
-    let (path, mime) = worker
+    let (path, mime, preview, expires) = worker
         .asset(&id, &tag, &file)
         .await
         .ok_or(StatusCode::NOT_FOUND)?;
+    if let Some(render) = preview
+        && !render.ready().await
+    {
+        return Ok((
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(RETRY_AFTER, "2"), (CACHE_CONTROL, "no-store")],
+        )
+            .into_response());
+    }
+    if Instant::now() >= expires {
+        return Err(StatusCode::NOT_FOUND);
+    }
     let mut response = ServeFile::new(path)
         .call(request)
         .await
