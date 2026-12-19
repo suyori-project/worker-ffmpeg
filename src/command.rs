@@ -1,0 +1,252 @@
+//! Deterministic FFmpeg invocations. No upstream URL or header enters argv.
+use std::path::Path;
+use std::process::Stdio;
+use std::time::Duration;
+
+use suyori_contracts::suyori::common::v1::{
+    DeliveryMode::*, HardwareAccelKind, HardwareAccelKind::*,
+};
+use tokio::process::Command;
+
+use crate::{DEFAULT_HLS_SEGMENT_SECS, OutputFormat, WorkerFfmpegConfig};
+
+/// The loopback relay is the only URL accepted by the subprocess. Do not let
+/// an upstream playlist or a nested resource select another protocol.
+pub(crate) fn input_args(port: u16) -> Vec<String> {
+    vec![
+        "-protocol_whitelist".into(),
+        "http,tcp".into(),
+        "-format_whitelist".into(),
+        "matroska,webm,mov,mp4,m4a,3gp,3g2,mj2,mpegts,avi,ogg".into(),
+        "-i".into(),
+        format!("http://127.0.0.1:{port}/input"),
+    ]
+}
+
+/// Parameters needed by the encoder after source validation and policy selection.
+pub struct FfmpegInvocation<'a> {
+    /// Port of a worker-owned, session-specific HTTP relay.
+    pub input_port: u16,
+    /// Policy-selected mode.
+    pub mode: suyori_contracts::suyori::common::v1::DeliveryMode,
+    /// Output format supported by the client.
+    pub output: OutputFormat,
+    /// A verified hardware encoder or software.
+    pub hw_accel: HardwareAccelKind,
+    /// VA-API / QSV device path.
+    pub vaapi_device: &'a str,
+    /// Optional output bitrate ceiling in kbps.
+    pub max_video_bitrate_kbps: Option<u32>,
+    /// Target height if downscaling is required.
+    pub scale_height: Option<u32>,
+    /// Whether HDR needs to be mapped to SDR during a video transcode.
+    pub tone_map: bool,
+    /// Requested maximum audio channels, zero means unspecified.
+    pub max_channels: u32,
+    /// Seek offset in seconds.
+    pub start_position_seconds: f64,
+    /// Private output directory.
+    pub output_dir: &'a Path,
+}
+
+fn encoder(
+    kind: HardwareAccelKind,
+    device: &str,
+    scale: Option<u32>,
+    tonemap: bool,
+) -> (Vec<String>, Vec<String>) {
+    let mut init = Vec::new();
+    let mut filters = Vec::new();
+    if tonemap {
+        filters.push("zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv".into());
+    }
+    if let Some(height) = scale {
+        filters.push(format!("scale=-2:{}", height & !1));
+    }
+    let (name, preset) = match kind {
+        HARDWARE_ACCEL_KIND_VAAPI => {
+            init.extend(["-vaapi_device".into(), device.into()]);
+            filters.push("format=nv12,hwupload".into());
+            ("h264_vaapi", None)
+        }
+        HARDWARE_ACCEL_KIND_QSV => {
+            init.extend(["-qsv_device".into(), device.into()]);
+            filters.push("format=nv12".into());
+            ("h264_qsv", None)
+        }
+        HARDWARE_ACCEL_KIND_NVENC => {
+            filters.push("format=yuv420p".into());
+            ("h264_nvenc", Some("p4"))
+        }
+        _ => {
+            filters.push("format=yuv420p".into());
+            ("libx264", Some("veryfast"))
+        }
+    };
+    let mut args = vec!["-vf".into(), filters.join(","), "-c:v".into(), name.into()];
+    if let Some(value) = preset {
+        args.extend(["-preset".into(), value.into()]);
+    }
+    (init, args)
+}
+
+/// Build shell-free arguments for a validated transform.
+pub fn build_ffmpeg_args(spec: &FfmpegInvocation<'_>) -> Vec<String> {
+    let mut args = vec![
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-nostdin".into(),
+        "-y".into(),
+        "-filter_threads".into(),
+        "2".into(),
+    ];
+    let video = spec.mode == DELIVERY_MODE_VIDEO_TRANSCODE;
+    let (init, encode) = encoder(
+        spec.hw_accel,
+        spec.vaapi_device,
+        spec.scale_height,
+        spec.tone_map,
+    );
+    if video {
+        args.extend(init);
+    }
+    if spec.start_position_seconds > 0.0 {
+        args.extend(["-ss".into(), format!("{:.3}", spec.start_position_seconds)]);
+    }
+    args.extend(input_args(spec.input_port));
+    args.extend(["-map".into(), "0:V:0".into(), "-map".into(), "0:a:0".into()]);
+    if video {
+        args.extend(encode);
+        args.extend(["-threads".into(), "4".into()]);
+        if let Some(kbps) = spec.max_video_bitrate_kbps.filter(|b| *b > 0) {
+            args.extend([
+                "-b:v".into(),
+                format!("{kbps}k"),
+                "-maxrate".into(),
+                format!("{kbps}k"),
+                "-bufsize".into(),
+                format!("{}k", kbps.saturating_mul(2)),
+            ]);
+        }
+    } else {
+        args.extend(["-c:v".into(), "copy".into()]);
+    }
+
+    if spec.mode == DELIVERY_MODE_LOSSLESS_REMUX {
+        args.extend(["-c:a".into(), "copy".into()]);
+    } else {
+        args.extend(["-c:a".into(), "aac".into(), "-b:a".into(), "192k".into()]);
+        if (1..=2).contains(&spec.max_channels) {
+            args.extend(["-ac".into(), spec.max_channels.to_string()]);
+        }
+    }
+
+    match spec.output {
+        OutputFormat::Matroska => {
+            args.extend(
+                [
+                    "-map",
+                    "0:s?",
+                    "-map",
+                    "0:t?",
+                    "-c:s",
+                    "copy",
+                    "-c:t",
+                    "copy",
+                    "-map_chapters",
+                    "0",
+                    "-f",
+                    "matroska",
+                ]
+                .map(str::to_owned),
+            );
+        }
+        OutputFormat::Webm => args.extend(["-f".into(), "webm".into()]),
+        OutputFormat::Mp4 => {
+            args.extend(
+                [
+                    "-map_chapters",
+                    "0",
+                    "-movflags",
+                    "+frag_keyframe+delay_moov+default_base_moof+global_sidx",
+                    "-f",
+                    "mp4",
+                ]
+                .map(str::to_owned),
+            );
+        }
+        OutputFormat::Hls => {
+            if video {
+                args.extend([
+                    "-force_key_frames".into(),
+                    format!("expr:gte(t,n_forced*{DEFAULT_HLS_SEGMENT_SECS})"),
+                ]);
+            }
+            args.extend([
+                "-f".into(),
+                "hls".into(),
+                "-hls_time".into(),
+                DEFAULT_HLS_SEGMENT_SECS.to_string(),
+                "-hls_playlist_type".into(),
+                "event".into(),
+                "-hls_flags".into(),
+                "temp_file".into(),
+                "-hls_segment_filename".into(),
+                spec.output_dir
+                    .join("seg_%05d.ts")
+                    .to_string_lossy()
+                    .into_owned(),
+            ]);
+        }
+    }
+    args.push(
+        spec.output_dir
+            .join(spec.output.filename())
+            .to_string_lossy()
+            .into_owned(),
+    );
+    args
+}
+
+pub(crate) async fn available_encoders(config: &WorkerFfmpegConfig) -> Vec<HardwareAccelKind> {
+    let mut usable = Vec::new();
+    for &kind in &config.hw_accel {
+        let (init, args) = encoder(kind, &config.vaapi_device, None, false);
+        let mut command = Command::new(&config.ffmpeg_bin);
+        command
+            .args([
+                "-nostdin",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-filter_threads",
+                "1",
+            ])
+            .args(init)
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                "color=s=128x128:d=0.1",
+                "-frames:v",
+                "1",
+            ])
+            .args(args)
+            .args(["-threads", "1", "-f", "null", "-"]);
+        if success(&mut command).await {
+            usable.push(kind);
+        }
+    }
+    usable
+}
+
+pub(crate) async fn success(command: &mut Command) -> bool {
+    let status = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .status();
+    matches!(tokio::time::timeout(Duration::from_secs(4),status).await,Ok(Ok(result)) if result.success())
+}
