@@ -1,4 +1,5 @@
 """Run against the production worker image and an independent HTTP media origin."""
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import json
 import os
@@ -26,6 +27,13 @@ def engine(*args, check=True):
     return run(ENGINE, *args, check=check)
 
 
+def fixture_fonts():
+    ttf = Path(run("fc-match", "-f", "%{file}", "DejaVu Sans"))
+    otf = next(p for p in sorted(Path(f) for f in run("fc-list", "-f", "%{file}\n").splitlines())
+               if p.suffix == ".otf" and p.stat().st_size <= 2**20 and p.read_bytes()[:4] == b"OTTO")
+    return ttf, otf
+
+
 def media(path):
     run("ffmpeg", "-nostdin", "-v", "error", "-filter_threads", "1",
         "-f", "lavfi", "-i", "testsrc2=duration=10:size=320x180:rate=24",
@@ -34,6 +42,18 @@ def media(path):
         "-g", "24", "-c:a", "aac", str(path / "sample.mkv"))
     run("ffmpeg", "-nostdin", "-v", "error", "-i", str(path / "sample.mkv"),
         "-c:v", "copy", "-c:a", "flac", str(path / "audio.mkv"))
+    ttf, otf = fixture_fonts()
+    fixtures = Path(__file__).parent / "fixtures"
+    run("ffmpeg", "-nostdin", "-v", "error", "-i", str(path / "sample.mkv"),
+        "-i", str(fixtures / "styled.ass"), "-i", str(fixtures / "caption.vtt"),
+        "-f", "ffmetadata", "-i", str(fixtures / "chapters.ffmetadata"),
+        "-map", "0:v:0", "-map", "0:a:0", "-map", "1:s:0", "-map", "2:s:0",
+        "-map_chapters", "3", "-c", "copy", "-metadata:s:s:0", "language=eng",
+        "-metadata:s:s:0", "title=Styled subtitle", "-disposition:s:0", "forced",
+        "-attach", str(ttf), "-metadata:s:t:0", "mimetype=application/x-truetype-font",
+        "-metadata:s:t:0", "filename=../../forbidden.ttf",
+        "-attach", str(otf), "-metadata:s:t:1", "mimetype=application/vnd.ms-opentype",
+        "-metadata:s:t:1", "filename=display.otf", str(path / "styled.mkv"))
     (path / "invalid.mkv").write_bytes(b"invalid media")
     (path / "nginx.conf").write_text("""
 server {
@@ -93,7 +113,7 @@ class Stack:
                    "-e", f"SUYORI_WORKER_PUBLIC_BASE_URL={self.base}",
                    "-e", "SUYORI_WORKER_ALLOWED_ORIGINS=http://source:8080",
                    "-e", "SUYORI_WORKER_MAX_SESSIONS=1",
-                   "-e", "SUYORI_WORKER_SESSION_TTL_SECS=6", IMAGE)
+                   "-e", "SUYORI_WORKER_SESSION_TTL_SECS=10", IMAGE)
             self.ready()
             yield
         finally:
@@ -123,13 +143,16 @@ class Stack:
             assert error["code"] == code, (name, error["code"], error["message"])
             return error
 
-    def start(self, filename="sample.mkv", *, container="mp4", height=1080, code=None):
+    def start(self, filename="sample.mkv", *, container="mp4", height=1080, code=None,
+              formats=("ass", "webvtt"), offset=0):
         req = {
+            "startPositionSeconds": offset,
             "sourceStream": {"streamUrl": "http://source:8080/" + filename,
                              "requiredHeaders": {"X-Fixture": "worker"},
                              "videoCodec": "h264", "audioCodec": "aac", "container": "mkv"},
             "client": {"directContainers": [container], "videoCodecs": ["h264"],
-                       "audioCodecs": ["aac"], "subtitleFormats": ["ass", "webvtt"],
+                       "audioCodecs": ["aac"], "subtitleFormats": formats,
+                       "supportsEmbeddedFonts": True, "supportsChapters": True,
                        "maxHeight": height, "maxAudioChannels": 2},
             "limits": {"allowLosslessRemux": True, "allowAudioTranscode": True,
                        "allowVideoTranscode": True, "preserveHdrMetadata": True,
@@ -201,8 +224,91 @@ def hls(stack, dest):
     index = dest / "index.m3u8"
     index.write_bytes(playlist)
     decode(index)
+    preview = result["trickplay"]["spriteUrls"][0]
+    assert fetch(preview)[1].startswith(b"\xff\xd8")
     stack.stop(result)
+    fetch(preview, status=404)
     print("PASS HLS, H.264 scaling, AAC, segment serving, seek, decode and cleanup")
+
+
+def assets(stack, dest):
+    caps = stack.rpc("GetTransformCapabilities", {})["capabilities"]
+    assert all(caps["preserves" + k] for k in ("AssSubtitles", "EmbeddedFonts", "Chapters", "HdrMetadata"))
+    stack.start("styled.mkv", formats=["webvtt"], code="failed_precondition")
+    stack.empty()
+    result = stack.start("styled.mkv")
+    assert result["activeMode"] == "DELIVERY_MODE_LOSSLESS_REMUX"
+    chapters = result["chapters"]
+    assert [(c["title"], c.get("startSeconds", 0), c["endSeconds"]) for c in chapters] == [
+        ("Opening", 0, 3.5), ("Episode", 3.5, 10)]
+    tracks = {t["format"]: t for t in result["embeddedSubtitles"]}
+    assert set(tracks) == {"ass", "vtt"}
+    styled = tracks["ass"]
+    assert styled["label"] == "Styled subtitle" and styled["language"] == "eng" and styled["forced"]
+    assert not tracks["vtt"].get("fontUrls")
+    origin = {"Origin": "https://player.example.test"}
+    headers, body = fetch(styled["url"], headers=origin)
+    assert headers["Access-Control-Allow-Origin"] == "*"
+    assert headers["Content-Type"].startswith("text/x-ssa")
+    assert b"Style: Default,DejaVu Sans" in body and b"Styled sample" in body
+    (dest / "styled.ass").write_bytes(body)
+    (dest / "styled.mp4").write_bytes(fetch(result["playlistOrStreamUrl"])[1])
+    (dest / "fonts").mkdir()
+    headers, body = fetch(tracks["vtt"]["url"])
+    assert headers["Content-Type"].startswith("text/vtt") and b"Sample caption" in body
+    assert len(styled["fontUrls"]) == 2
+    for url, font in zip(styled["fontUrls"], fixture_fonts()):
+        headers, body = fetch(url, headers=origin)
+        assert headers["Access-Control-Allow-Origin"] == "*"
+        assert headers["Content-Type"] == "font/" + font.suffix[1:]
+        assert body == font.read_bytes()
+        (dest / "fonts" / font.name).write_bytes(body)
+        assert "forbidden" not in url
+    assert not engine("exec", stack.worker, "find", "/tmp", "-name", "forbidden.ttf")
+
+    def frame(vf):
+        return subprocess.check_output([
+            "ffmpeg", "-v", "error", "-filter_threads", "1", "-i", "styled.mp4",
+            "-ss", "2", "-vf", vf, "-map", "0:v:0", "-frames:v", "1",
+            "-threads", "1", "-f", "rawvideo", "-pix_fmt", "gray", "-",
+        ], cwd=dest)
+
+    plain, rendered = frame("null"), frame("ass=styled.ass:fontsdir=fonts")
+    assert len(plain) == len(rendered) == 320 * 180
+    assert sum(abs(a - b) > 10 for a, b in zip(plain, rendered)) > 100
+
+    sheet = result["trickplay"]
+    assert not engine("exec", stack.worker, "find", SCRATCH, "-name", "preview.jpg")
+    urls = [sheet["vttUrl"], sheet["spriteUrls"][0]]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        (index_headers, cues), (headers, jpeg) = pool.map(fetch, urls)
+    assert index_headers["Content-Type"].startswith("text/vtt") and cues.startswith(b"WEBVTT")
+    assert b"00:00:05.000 --> " in cues and b"preview.jpg#xywh=160,0,160,90" in cues
+    assert headers["Content-Type"] == "image/jpeg" and jpeg[:2] == b"\xff\xd8"
+    sprite = dest / "preview.jpg"
+    sprite.write_bytes(jpeg)
+    dims = run("ffprobe", "-v", "error", "-show_entries", "stream=width,height",
+               "-of", "csv=p=0", str(sprite))
+    assert dims == f'{sheet["columns"] * sheet["tileWidth"]},{sheet["rows"] * sheet["tileHeight"]}'
+    pixels = subprocess.check_output(["ffmpeg", "-v", "error", "-i", str(sprite), "-filter_threads",
+                                      "1", "-f", "rawvideo", "-pix_fmt", "gray", "-"])
+    width = sheet["columns"] * 160
+    first = b"".join(pixels[i:i+160] for i in range(0, width * 90, width))
+    second = b"".join(pixels[i+160:i+320] for i in range(0, width * 90, width))
+    assert first != second and min(max(first), max(second)) > 100
+    stack.stop(result)
+    for url in urls + styled["fontUrls"] + [t["url"] for t in tracks.values()]:
+        fetch(url, status=404)
+
+    offset = stack.start("styled.mkv", formats=["ass"], offset=2)
+    assert [s["format"] for s in offset["embeddedSubtitles"]] == ["ass"]
+    assert offset["chapters"][0]["endSeconds"] == 1.5
+    stack.stop(offset)
+    hls = stack.start("styled.mkv", container="hls", height=90)
+    assert b"Styled sample" in fetch(hls["embeddedSubtitles"][0]["url"])[1]
+    assert fetch(hls["trickplay"]["spriteUrls"][0])[1].startswith(b"\xff\xd8")
+    stack.stop(hls)
+    print("PASS libass subtitle pixels, WebVTT, exact TTF and OTF, CORS, chapters, JPEG tiles, WebVTT cues and cleanup")
 
 
 def main():
@@ -219,8 +325,12 @@ def main():
                 stack.empty()
             files(stack, Path(out))
             hls(stack, Path(out))
-            result = stack.start()
-            time.sleep(7.3)
+            assets(stack, Path(out))
+            result = stack.start("styled.mkv")
+            fetch(result["trickplay"]["spriteUrls"][0])
+            time.sleep(11.3)
+            fetch(result["embeddedSubtitles"][0]["url"], status=404)
+            fetch(result["trickplay"]["spriteUrls"][0], status=404)
             fetch(result["playlistOrStreamUrl"], status=404)
             stack.empty()
             old = stack.start()

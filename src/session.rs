@@ -1,6 +1,5 @@
 //! A session owns its slot, temporary files and running work. Dropping an
 //! in-flight start or a published session releases all of them.
-use std::path::Path;
 use std::process::Stdio;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -12,19 +11,22 @@ use suyori_contracts::suyori::plugin::v1::{
     StartTransformSessionRequest, StartTransformSessionResponse,
 };
 use tempfile::TempDir;
-use tokio::process::{Child, Command};
+use tokio::process::Command;
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 use uuid::Uuid;
 
 use crate::{
-    FfmpegInvocation, Inner, OutputFormat, WorkerFfmpegPlugin, build_ffmpeg_args,
-    command::available_encoders,
+    FfmpegInvocation, Inner, OutputFormat, WorkerFfmpegPlugin,
+    assets::{Extraction, Files},
+    command::{available_encoders, session_args},
     plan::is_hdr_profile,
     plan_transform,
     probe::Probe,
-    source::{Relay, Upstream},
+    process::Running,
+    source::Upstream,
+    trickplay::{Preview, Video},
 };
 
 pub(crate) struct Session {
@@ -33,6 +35,8 @@ pub(crate) struct Session {
     _permit: OwnedSemaphorePermit,
     format: OutputFormat,
     tasks: Vec<JoinHandle<()>>,
+    files: Files,
+    pub preview: Option<Preview>,
 }
 
 impl Drop for Session {
@@ -63,7 +67,7 @@ impl Session {
         {
             return Some("video/mp2t");
         }
-        None
+        self.files.get(name).copied()
     }
 }
 
@@ -134,17 +138,7 @@ impl WorkerFfmpegPlugin {
         let format = plan
             .output
             .ok_or_else(|| ConnectError::failed_precondition(plan.reason))?;
-        if limits.preserve_ass_subtitles
-            && format != OutputFormat::Matroska
-            && input
-                .streams
-                .iter()
-                .any(|s| matches!(s.codec_name.as_str(), "ass" | "ssa"))
-        {
-            return Err(ConnectError::failed_precondition(
-                "this output cannot retain the embedded ASS track",
-            ));
-        }
+        let extraction = Extraction::plan(&input, &client, format, limits.preserve_ass_subtitles)?;
 
         tokio::fs::create_dir_all(&cfg.work_dir)
             .await
@@ -168,7 +162,7 @@ impl WorkerFfmpegPlugin {
             output_dir: dir.path(),
         };
         let child = Command::new(&cfg.ffmpeg_bin)
-            .args(build_ffmpeg_args(&spec))
+            .args(session_args(&spec, &extraction))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -177,7 +171,7 @@ impl WorkerFfmpegPlugin {
             .map_err(|_| ConnectError::unavailable("cannot start ffmpeg"))?;
         let mut process = Running {
             child,
-            _relay: relay,
+            relay: Arc::new(relay),
         };
         let mut running = true;
         loop {
@@ -185,7 +179,11 @@ impl WorkerFfmpegPlugin {
                 running = false;
                 break;
             }
-            if format == OutputFormat::Hls && dir.path().join("index.m3u8").is_file() {
+            // Subtitle muxers must flush every cue before a client can fetch a complete sidecar.
+            if format == OutputFormat::Hls
+                && !extraction.has_subtitles()
+                && dir.path().join("index.m3u8").is_file()
+            {
                 break;
             }
             sleep(Duration::from_millis(50)).await;
@@ -211,7 +209,10 @@ impl WorkerFfmpegPlugin {
         }
 
         let id = Uuid::now_v7().to_string();
-        let url = format!("{}/{}", self.session_url(&id)?, format.filename());
+        let base = self.session_url(&id)?;
+        let url = format!("{base}/{}", format.filename());
+        let (embedded_subtitles, files) = extraction.finish(dir.path(), &id, &base).await?;
+        let chapters = input.chapters(req.start_position_seconds);
         let lifetime = Duration::from_secs(cfg.session_ttl_secs);
         output.session_id = id.clone();
         output.stream_url = url.clone();
@@ -236,7 +237,21 @@ impl WorkerFfmpegPlugin {
             _permit: permit,
             format,
             tasks: vec![],
+            files,
+            preview: None,
         };
+        let trickplay = input.duration(req.start_position_seconds).map(|duration| {
+            let video = Video {
+                path: session.dir.path().join(format.filename()),
+                live: running.then(|| Arc::downgrade(&process.relay)),
+                offset: req.start_position_seconds,
+            };
+            let (preview, sheet, task) =
+                Preview::new(cfg, duration, &base, session.dir.path(), video);
+            session.preview = Some(preview);
+            session.tasks.push(task);
+            sheet
+        });
         let mut sessions = self.inner.sessions.lock().await;
         if running {
             session.tasks.push(tokio::spawn(
@@ -252,56 +267,11 @@ impl WorkerFfmpegPlugin {
             active_mode: plan.planned_mode.into(),
             playlist_or_stream_url: url,
             output_stream: Some(output).into(),
+            embedded_subtitles,
+            chapters,
+            trickplay: trickplay.into(),
             ..Default::default()
         })
-    }
-}
-
-struct Running {
-    child: Child,
-    _relay: Relay,
-}
-
-impl Running {
-    async fn finished(&mut self, dir: &Path, limit: u64) -> Result<bool, ConnectError> {
-        let status = self
-            .child
-            .try_wait()
-            .map_err(|_| ConnectError::internal("ffmpeg wait failed"))?;
-        if status.is_some_and(|s| !s.success()) {
-            return Err(ConnectError::unavailable(
-                "ffmpeg could not transform media",
-            ));
-        }
-        enforce_budget(dir, limit).await?;
-        Ok(status.is_some())
-    }
-
-    async fn monitor(mut self, owner: Weak<Inner>, id: String) {
-        loop {
-            sleep(Duration::from_millis(200)).await;
-            let Some(inner) = owner.upgrade() else {
-                return;
-            };
-            let Some(path) = inner
-                .sessions
-                .lock()
-                .await
-                .get(&id)
-                .map(|s| s.dir.path().to_owned())
-            else {
-                return;
-            };
-            match self.finished(&path, inner.config.max_output_bytes).await {
-                Ok(false) => continue,
-                Ok(true) => return,
-                Err(_) => {
-                    tracing::warn!("ending failed HLS session");
-                    inner.sessions.lock().await.remove(&id);
-                    return;
-                }
-            }
-        }
     }
 }
 
@@ -317,23 +287,4 @@ async fn reap(owner: Weak<Inner>) {
             .await
             .retain(|_, session| session.expires > Instant::now());
     }
-}
-
-pub(crate) async fn enforce_budget(path: &Path, limit: u64) -> Result<(), ConnectError> {
-    let error = |_| ConnectError::internal("cannot measure session directory");
-    let mut files = tokio::fs::read_dir(path).await.map_err(error)?;
-    let mut bytes = 0u64;
-    while let Some(file) = files.next_entry().await.map_err(error)? {
-        match file.metadata().await {
-            Ok(meta) => bytes = bytes.saturating_add(meta.len()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(error(e)),
-        }
-        if bytes > limit {
-            return Err(ConnectError::resource_exhausted(
-                "session output exceeded scratch budget",
-            ));
-        }
-    }
-    Ok(())
 }

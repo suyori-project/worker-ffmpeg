@@ -2,14 +2,17 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod assets;
 mod command;
 mod config;
 mod http;
 mod lifecycle;
 mod plan;
 mod probe;
+mod process;
 mod session;
 mod source;
+mod trickplay;
 
 pub use command::{FfmpegInvocation, build_ffmpeg_args};
 pub use config::*;
@@ -114,6 +117,9 @@ impl PlaybackTransformPluginService for WorkerFfmpegPlugin {
                 supported_modes: modes,
                 hardware_accel: hardware.into_iter().map(Into::into).collect(),
                 preserves_hdr_metadata: true,
+                preserves_ass_subtitles: true,
+                preserves_embedded_fonts: true,
+                preserves_chapters: true,
                 max_concurrent_sessions: cfg.max_concurrent_sessions,
                 active_sessions: self.active_session_count() as u32,
                 ..Default::default()

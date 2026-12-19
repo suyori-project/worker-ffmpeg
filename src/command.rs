@@ -92,6 +92,13 @@ fn encoder(
 
 /// Build shell-free arguments for a validated transform.
 pub fn build_ffmpeg_args(spec: &FfmpegInvocation<'_>) -> Vec<String> {
+    session_args(spec, &crate::assets::Extraction::default())
+}
+
+pub(crate) fn session_args(
+    spec: &FfmpegInvocation<'_>,
+    assets: &crate::assets::Extraction,
+) -> Vec<String> {
     let mut args = vec![
         "-hide_banner".into(),
         "-loglevel".into(),
@@ -114,6 +121,7 @@ pub fn build_ffmpeg_args(spec: &FfmpegInvocation<'_>) -> Vec<String> {
     if spec.start_position_seconds > 0.0 {
         args.extend(["-ss".into(), format!("{:.3}", spec.start_position_seconds)]);
     }
+    assets.dump_fonts(&mut args, spec.output_dir);
     args.extend(input_args(spec.input_port));
     args.extend(["-map".into(), "0:V:0".into(), "-map".into(), "0:a:0".into()]);
     if video {
@@ -206,6 +214,7 @@ pub fn build_ffmpeg_args(spec: &FfmpegInvocation<'_>) -> Vec<String> {
             .to_string_lossy()
             .into_owned(),
     );
+    assets.map_subtitles(&mut args, spec.output_dir);
     args
 }
 

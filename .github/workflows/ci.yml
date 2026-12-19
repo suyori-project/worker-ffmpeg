@@ -25,7 +25,7 @@ jobs:
       - name: Install media test tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ffmpeg
+          sudo apt-get install -y --no-install-recommends ffmpeg fontconfig fonts-dejavu-core fonts-freefont-otf
       - name: Build the release image
         run: docker build -t suyori-worker:test .
       - name: Verify ConnectRPC, decoded output, seeks and session cleanup
