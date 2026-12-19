@@ -5,7 +5,7 @@
 use std::net::SocketAddr;
 use std::process::ExitCode;
 
-use suyori_worker_ffmpeg::{WorkerFfmpegConfig, WorkerFfmpegPlugin, build_server_from_plugin};
+use suyori_worker_ffmpeg::{WorkerFfmpegConfig, WorkerFfmpegPlugin};
 
 const DEFAULT_LISTEN_ADDR: &str = "0.0.0.0:8081";
 
@@ -38,11 +38,11 @@ async fn run() -> Result<(), String> {
     let config = WorkerFfmpegConfig::from_env().map_err(|err| err.to_string())?;
     let worker = WorkerFfmpegPlugin::try_new(config).map_err(|err| err.to_string())?;
 
-    build_server_from_plugin(worker)
-        .bind(addr)
+    let result = suyori_plugin_sdk::bind_axum(addr, worker.router())
         .await
         .map_err(|err| err.to_string())?
         .serve_until_signal()
-        .await
-        .map_err(|err| err.to_string())
+        .await;
+    worker.shutdown().await;
+    result.map_err(|err| err.to_string())
 }

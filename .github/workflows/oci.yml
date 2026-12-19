@@ -1,0 +1,21 @@
+name: Publish OCI Image
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+jobs:
+  oci:
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    uses: suyori-project/.github/.github/workflows/reusable-oci-image.yml@main
+    with:
+      image_name: worker-ffmpeg
+      platforms: linux/amd64
+      push: true
+      attest: true

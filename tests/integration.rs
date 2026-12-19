@@ -1,5 +1,3 @@
-use std::path::Path;
-
 use http::Uri;
 use suyori_contracts::buffa::{EnumValue, MessageField};
 use suyori_contracts::connectrpc::client::{ClientConfig, ServiceTransport};
@@ -10,13 +8,12 @@ use suyori_contracts::suyori::common::v1::{
 use suyori_contracts::suyori::plugin::v1::{
     GetManifestRequest, GetTransformCapabilitiesRequest, MediaStreamDescriptor,
     PlanTransformRequest, PlaybackTransformPluginServiceClient, PluginCategory,
-    PluginServiceClient, StartTransformSessionRequest, StopTransformSessionRequest,
-    TransformPolicyLimits,
+    PluginServiceClient, StopTransformSessionRequest, TransformPolicyLimits,
 };
 use suyori_plugin_sdk::conformance::assert_plugin_conformance;
 use suyori_worker_ffmpeg::{
-    FfmpegInvocation, PLUGIN_ID, WorkerFfmpegConfig, WorkerFfmpegPlugin, build_ffmpeg_args,
-    build_router, build_server_from_plugin, parse_hw_accel_list,
+    FfmpegInvocation, OutputFormat, PLUGIN_ID, WorkerFfmpegConfig, WorkerFfmpegPlugin,
+    build_ffmpeg_args, parse_hw_accel_list, plan_transform,
 };
 
 fn test_client(
@@ -78,660 +75,295 @@ fn permissive_limits() -> TransformPolicyLimits {
     }
 }
 
+use DeliveryMode::*;
+use HardwareAccelKind::*;
+use HdrProfile::*;
+
+fn settings() -> WorkerFfmpegConfig {
+    WorkerFfmpegConfig {
+        allowed_origins: vec!["https://cdn.example.test".into()],
+        ..Default::default()
+    }
+}
+
 #[tokio::test]
 async fn plugin_conformance_and_manifest_invariants() {
-    let config = WorkerFfmpegConfig {
-        hw_accel: vec![
-            HardwareAccelKind::HARDWARE_ACCEL_KIND_VAAPI,
-            HardwareAccelKind::HARDWARE_ACCEL_KIND_NONE,
-        ],
-        ..WorkerFfmpegConfig::dry_run()
-    };
-
-    assert_plugin_conformance(build_router(config.clone()))
+    let worker = WorkerFfmpegPlugin::try_new(settings()).unwrap();
+    assert_plugin_conformance(worker.server().into_router())
         .await
-        .expect("worker-ffmpeg must pass SDK plugin conformance");
-
-    let transport = ServiceTransport::new(ConnectRpcService::new(build_router(config)));
-    let base_uri: Uri = "http://localhost".parse().expect("valid URI");
-    let cfg = ClientConfig::new(base_uri).with_protocol(Protocol::Connect);
-    let plugin_client = PluginServiceClient::new(transport, cfg);
-    let manifest = plugin_client
+        .unwrap();
+    let transport = ServiceTransport::new(ConnectRpcService::new(worker.server().into_router()));
+    let config =
+        ClientConfig::new("http://localhost".parse().unwrap()).with_protocol(Protocol::Connect);
+    let plugin = PluginServiceClient::new(transport, config);
+    let manifest = plugin
         .get_manifest(GetManifestRequest::default())
         .await
-        .expect("GetManifest succeeds")
+        .unwrap()
         .into_view()
         .to_owned_message()
         .manifest
         .into_option()
-        .expect("manifest present");
-
+        .unwrap();
     assert_eq!(manifest.id, PLUGIN_ID);
     assert_eq!(manifest.license_spdx, "AGPL-3.0-or-later");
     assert_eq!(
         manifest.categories,
-        vec![EnumValue::from(
+        [EnumValue::from(
             PluginCategory::PLUGIN_CATEGORY_PLAYBACK_TRANSFORM
         )]
     );
     assert_eq!(
         manifest.supported_domains,
-        vec![
+        [
             EnumValue::from(MediaDomain::MEDIA_DOMAIN_ANIME),
             EnumValue::from(MediaDomain::MEDIA_DOMAIN_SHOW),
             EnumValue::from(MediaDomain::MEDIA_DOMAIN_MOVIE),
         ]
     );
-}
-
-#[tokio::test]
-async fn get_transform_capabilities_reports_config_and_active_sessions() {
-    let config = WorkerFfmpegConfig {
-        hw_accel: vec![
-            HardwareAccelKind::HARDWARE_ACCEL_KIND_QSV,
-            HardwareAccelKind::HARDWARE_ACCEL_KIND_VAAPI,
-        ],
-        max_concurrent_sessions: 3,
-        ..WorkerFfmpegConfig::dry_run()
-    };
-    let client = test_client(build_router(config));
+    let client = test_client(worker.server().into_router());
     let caps = client
         .get_transform_capabilities(GetTransformCapabilitiesRequest::default())
         .await
-        .expect("GetTransformCapabilities succeeds")
+        .unwrap()
         .into_view()
         .to_owned_message()
         .capabilities
         .into_option()
-        .expect("capabilities present");
-
-    assert_eq!(caps.max_concurrent_sessions, 3);
+        .unwrap();
     assert_eq!(caps.active_sessions, 0);
-    assert!(caps.preserves_ass_subtitles);
-    assert!(caps.preserves_embedded_fonts);
-    assert!(caps.preserves_chapters);
-    assert!(caps.preserves_hdr_metadata);
+    assert_eq!(caps.max_concurrent_sessions, 4);
     assert_eq!(
-        caps.supported_modes,
-        vec![
-            EnumValue::from(DeliveryMode::DELIVERY_MODE_LOSSLESS_REMUX),
-            EnumValue::from(DeliveryMode::DELIVERY_MODE_AUDIO_TRANSCODE),
-            EnumValue::from(DeliveryMode::DELIVERY_MODE_VIDEO_TRANSCODE),
-        ]
+        caps.supported_modes
+            .contains(&DELIVERY_MODE_VIDEO_TRANSCODE.into()),
+        !caps.hardware_accel.is_empty()
     );
-    assert_eq!(
-        caps.hardware_accel,
-        vec![
-            EnumValue::from(HardwareAccelKind::HARDWARE_ACCEL_KIND_QSV),
-            EnumValue::from(HardwareAccelKind::HARDWARE_ACCEL_KIND_VAAPI),
-        ]
-    );
-}
-
-#[tokio::test]
-async fn plan_transform_follows_strict_fidelity_cascade_and_enforces_limits() {
-    let config = WorkerFfmpegConfig {
-        hw_accel: vec![
-            HardwareAccelKind::HARDWARE_ACCEL_KIND_NONE,
-            HardwareAccelKind::HARDWARE_ACCEL_KIND_NVENC,
-            HardwareAccelKind::HARDWARE_ACCEL_KIND_VAAPI,
-        ],
-        ..WorkerFfmpegConfig::dry_run()
-    };
-    let client = test_client(build_router(config));
-
-    // 1. Video + audio compatible (container mismatch MKV vs MP4) -> LOSSLESS_REMUX
-    let plan_remux = client
-        .plan_transform(PlanTransformRequest {
-            source_stream: MessageField::some(sample_stream(
-                "h264",
-                "aac",
-                HdrProfile::HDR_PROFILE_SDR,
-                1080,
-            )),
-            client: MessageField::some(browser_client(
-                &["ass", "webvtt"],
-                &[HdrProfile::HDR_PROFILE_SDR],
-            )),
-            limits: MessageField::some(permissive_limits()),
-            ..Default::default()
-        })
-        .await
-        .expect("PlanTransform remux")
-        .into_view()
-        .to_owned_message();
-    assert!(plan_remux.feasible);
-    assert_eq!(
-        plan_remux.planned_mode,
-        EnumValue::from(DeliveryMode::DELIVERY_MODE_LOSSLESS_REMUX)
-    );
-    assert_eq!(
-        plan_remux.planned_hw_accel,
-        EnumValue::from(HardwareAccelKind::HARDWARE_ACCEL_KIND_NONE)
-    );
-
-    // 2. Video compatible, audio incompatible (FLAC) -> AUDIO_TRANSCODE (even for HDR10!)
-    let plan_audio = client
-        .plan_transform(PlanTransformRequest {
-            source_stream: MessageField::some(sample_stream(
-                "h264",
-                "flac",
-                HdrProfile::HDR_PROFILE_HDR10,
-                1080,
-            )),
-            client: MessageField::some(browser_client(
-                &["ass"],
-                &[HdrProfile::HDR_PROFILE_SDR, HdrProfile::HDR_PROFILE_HDR10],
-            )),
-            limits: MessageField::some(permissive_limits()),
-            ..Default::default()
-        })
-        .await
-        .expect("PlanTransform audio transcode")
-        .into_view()
-        .to_owned_message();
-    assert!(plan_audio.feasible);
-    assert_eq!(
-        plan_audio.planned_mode,
-        EnumValue::from(DeliveryMode::DELIVERY_MODE_AUDIO_TRANSCODE)
-    );
-    assert_eq!(
-        plan_audio.planned_hw_accel,
-        EnumValue::from(HardwareAccelKind::HARDWARE_ACCEL_KIND_NONE)
-    );
-
-    // 3. Video incompatible (HEVC SDR) -> last-resort VIDEO_TRANSCODE selecting highest priority HW accel (NVENC over NONE)
-    let plan_video = client
-        .plan_transform(PlanTransformRequest {
-            source_stream: MessageField::some(sample_stream(
-                "hevc",
-                "aac",
-                HdrProfile::HDR_PROFILE_SDR,
-                1080,
-            )),
-            client: MessageField::some(browser_client(
-                &["ass", "webvtt"],
-                &[HdrProfile::HDR_PROFILE_SDR],
-            )),
-            limits: MessageField::some(permissive_limits()),
-            ..Default::default()
-        })
-        .await
-        .expect("PlanTransform video transcode")
-        .into_view()
-        .to_owned_message();
-    assert!(plan_video.feasible);
-    assert_eq!(
-        plan_video.planned_mode,
-        EnumValue::from(DeliveryMode::DELIVERY_MODE_VIDEO_TRANSCODE)
-    );
-    assert_eq!(
-        plan_video.planned_hw_accel,
-        EnumValue::from(HardwareAccelKind::HARDWARE_ACCEL_KIND_NVENC)
-    );
-
-    // 4. HDR10 video transcode rejected when preserve_hdr_metadata = true
-    let plan_hdr_blocked = client
-        .plan_transform(PlanTransformRequest {
-            source_stream: MessageField::some(sample_stream(
-                "hevc",
-                "aac",
-                HdrProfile::HDR_PROFILE_HDR10,
-                2160,
-            )),
-            client: MessageField::some(browser_client(&["ass"], &[HdrProfile::HDR_PROFILE_SDR])),
-            limits: MessageField::some(permissive_limits()),
-            ..Default::default()
-        })
-        .await
-        .expect("PlanTransform HDR blocked")
-        .into_view()
-        .to_owned_message();
-    assert!(!plan_hdr_blocked.feasible);
-    assert!(plan_hdr_blocked.reason.contains("preserve_hdr_metadata"));
-
-    // 5. HDR10 video transcode allowed once preserve_hdr_metadata = false
-    let mut allow_hdr_drop = permissive_limits();
-    allow_hdr_drop.preserve_hdr_metadata = false;
-    let plan_hdr_allowed = client
-        .plan_transform(PlanTransformRequest {
-            source_stream: MessageField::some(sample_stream(
-                "hevc",
-                "aac",
-                HdrProfile::HDR_PROFILE_HDR10,
-                2160,
-            )),
-            client: MessageField::some(browser_client(&["ass"], &[HdrProfile::HDR_PROFILE_SDR])),
-            limits: MessageField::some(allow_hdr_drop),
-            ..Default::default()
-        })
-        .await
-        .expect("PlanTransform HDR allowed when limit relaxed")
-        .into_view()
-        .to_owned_message();
-    assert!(plan_hdr_allowed.feasible);
-    assert_eq!(
-        plan_hdr_allowed.planned_mode,
-        EnumValue::from(DeliveryMode::DELIVERY_MODE_VIDEO_TRANSCODE)
-    );
-
-    // 6. Video transcode rejected when preserve_ass_subtitles = true and client lacks ASS support
-    let plan_ass_blocked = client
-        .plan_transform(PlanTransformRequest {
-            source_stream: MessageField::some(sample_stream(
-                "hevc",
-                "aac",
-                HdrProfile::HDR_PROFILE_SDR,
-                1080,
-            )),
-            client: MessageField::some(browser_client(&["webvtt"], &[HdrProfile::HDR_PROFILE_SDR])),
-            limits: MessageField::some(permissive_limits()),
-            ..Default::default()
-        })
-        .await
-        .expect("PlanTransform ASS blocked")
-        .into_view()
-        .to_owned_message();
-    assert!(!plan_ass_blocked.feasible);
-    assert!(plan_ass_blocked.reason.contains("preserve_ass_subtitles"));
-
-    // 7. Video transcode rejected when allow_video_transcode = false
-    let mut no_video_transcode = permissive_limits();
-    no_video_transcode.allow_video_transcode = false;
-    let plan_disabled = client
-        .plan_transform(PlanTransformRequest {
-            source_stream: MessageField::some(sample_stream(
-                "hevc",
-                "aac",
-                HdrProfile::HDR_PROFILE_SDR,
-                1080,
-            )),
-            client: MessageField::some(browser_client(&["ass"], &[HdrProfile::HDR_PROFILE_SDR])),
-            limits: MessageField::some(no_video_transcode),
-            ..Default::default()
-        })
-        .await
-        .expect("PlanTransform disabled video transcode")
-        .into_view()
-        .to_owned_message();
-    assert!(!plan_disabled.feasible);
 }
 
 #[test]
-fn build_ffmpeg_args_generates_exact_shell_free_invocations_for_all_modes_and_hw_accels() {
-    let mut stream = sample_stream("hevc", "flac", HdrProfile::HDR_PROFILE_SDR, 2160);
-    stream.required_headers.insert(
-        "Authorization".into(),
-        "Bearer test-token\r\nX-Injected: bad".into(),
+fn constrained_cascade_checks_media_policy_and_available_hardware() {
+    let mut limits = permissive_limits();
+    let mut client = browser_client(&["ass"], &[HDR_PROFILE_SDR, HDR_PROFILE_HDR10]);
+    let available = [
+        HARDWARE_ACCEL_KIND_NONE,
+        HARDWARE_ACCEL_KIND_NVENC,
+        HARDWARE_ACCEL_KIND_VAAPI,
+    ];
+    let source = sample_stream("h264", "aac", HDR_PROFILE_SDR, 1080);
+    let remux = plan_transform(&source, &client, &limits, &available);
+    assert_eq!(remux.planned_mode, DELIVERY_MODE_LOSSLESS_REMUX);
+    assert_eq!(remux.output, Some(OutputFormat::Mp4));
+    limits.allow_lossless_remux = false;
+    let audio = plan_transform(
+        &sample_stream("avc1", "flac", HDR_PROFILE_HDR10, 1080),
+        &client,
+        &limits,
+        &available,
     );
-    let out_dir = Path::new("/tmp/suyori-test-session");
-
-    // 1. Lossless remux
-    let remux_args = build_ffmpeg_args(&FfmpegInvocation {
-        source_stream: &stream,
-        mode: DeliveryMode::DELIVERY_MODE_LOSSLESS_REMUX,
-        hw_accel: HardwareAccelKind::HARDWARE_ACCEL_KIND_NONE,
-        vaapi_device: "/dev/dri/renderD128",
-        max_video_bitrate_kbps: None,
-        max_height: 2160,
-        start_position_seconds: 12.5,
-        output_dir: out_dir,
-    });
-    assert!(remux_args.windows(2).any(|w| w == ["-ss", "12.500"]));
-    assert!(remux_args.windows(2).any(|w| w == ["-c:v", "copy"]));
-    assert!(remux_args.windows(2).any(|w| w == ["-c:a", "copy"]));
-    assert!(remux_args.windows(2).any(|w| w == ["-c:s", "copy"]));
-    assert!(remux_args.windows(2).any(|w| w == ["-map", "0"]));
-    assert!(remux_args.windows(2).any(|w| w == ["-map_chapters", "0"]));
-    // Sanitized header must not contain injected newline split
-    let hdr_pos = remux_args
-        .iter()
-        .position(|a| a == "-headers")
-        .expect("headers arg present");
-    assert!(!remux_args[hdr_pos + 1].contains("\r\nX-Injected"));
-
-    // 2. Audio transcode
-    let audio_args = build_ffmpeg_args(&FfmpegInvocation {
-        source_stream: &stream,
-        mode: DeliveryMode::DELIVERY_MODE_AUDIO_TRANSCODE,
-        hw_accel: HardwareAccelKind::HARDWARE_ACCEL_KIND_NONE,
-        vaapi_device: "/dev/dri/renderD128",
-        max_video_bitrate_kbps: None,
-        max_height: 2160,
-        start_position_seconds: 0.0,
-        output_dir: out_dir,
-    });
-    assert!(audio_args.windows(2).any(|w| w == ["-c:v", "copy"]));
-    assert!(audio_args.windows(2).any(|w| w == ["-c:a", "aac"]));
-    assert!(audio_args.windows(2).any(|w| w == ["-b:a", "192k"]));
-    assert!(audio_args.windows(2).any(|w| w == ["-c:s", "copy"]));
-
-    // 3. VA-API video transcode with bitrate ceiling & scale
-    let vaapi_args = build_ffmpeg_args(&FfmpegInvocation {
-        source_stream: &stream,
-        mode: DeliveryMode::DELIVERY_MODE_VIDEO_TRANSCODE,
-        hw_accel: HardwareAccelKind::HARDWARE_ACCEL_KIND_VAAPI,
-        vaapi_device: "/dev/dri/renderD128",
-        max_video_bitrate_kbps: Some(6000),
-        max_height: 1080,
-        start_position_seconds: 0.0,
-        output_dir: out_dir,
-    });
-    assert!(vaapi_args.windows(2).any(|w| w == ["-hwaccel", "vaapi"]));
-    assert!(vaapi_args.windows(2).any(|w| w == ["-c:v", "h264_vaapi"]));
-    assert!(vaapi_args.windows(2).any(|w| w == ["-b:v", "6000k"]));
-    assert!(vaapi_args.windows(2).any(|w| w == ["-maxrate", "6000k"]));
-    assert!(vaapi_args.windows(2).any(|w| w == ["-bufsize", "12000k"]));
+    assert_eq!(audio.planned_mode, DELIVERY_MODE_AUDIO_TRANSCODE);
+    let hdr = sample_stream("hevc", "aac", HDR_PROFILE_HDR10, 2160);
     assert!(
-        vaapi_args
-            .windows(2)
-            .any(|w| w == ["-vf", "scale_vaapi=w=-2:h=1080"])
+        plan_transform(&hdr, &client, &limits, &available)
+            .reason
+            .contains("preserve_hdr_metadata")
     );
-    assert!(vaapi_args.windows(2).any(|w| w == ["-f", "hls"]));
-    assert!(vaapi_args.last().is_some_and(|p| p.ends_with("index.m3u8")));
-
-    // 4. Intel QSV video transcode
-    let qsv_args = build_ffmpeg_args(&FfmpegInvocation {
-        source_stream: &stream,
-        mode: DeliveryMode::DELIVERY_MODE_VIDEO_TRANSCODE,
-        hw_accel: HardwareAccelKind::HARDWARE_ACCEL_KIND_QSV,
-        vaapi_device: "/dev/dri/renderD128",
-        max_video_bitrate_kbps: Some(5000),
-        max_height: 1080,
-        start_position_seconds: 0.0,
-        output_dir: out_dir,
-    });
-    assert!(qsv_args.windows(2).any(|w| w == ["-hwaccel", "qsv"]));
-    assert!(qsv_args.windows(2).any(|w| w == ["-c:v", "h264_qsv"]));
-    assert!(qsv_args.windows(2).any(|w| w == ["-f", "hls"]));
-
-    // 5. NVIDIA NVENC video transcode
-    let nvenc_args = build_ffmpeg_args(&FfmpegInvocation {
-        source_stream: &stream,
-        mode: DeliveryMode::DELIVERY_MODE_VIDEO_TRANSCODE,
-        hw_accel: HardwareAccelKind::HARDWARE_ACCEL_KIND_NVENC,
-        vaapi_device: "/dev/dri/renderD128",
-        max_video_bitrate_kbps: None,
-        max_height: 2160,
-        start_position_seconds: 0.0,
-        output_dir: out_dir,
-    });
-    assert!(nvenc_args.windows(2).any(|w| w == ["-hwaccel", "cuda"]));
-    assert!(nvenc_args.windows(2).any(|w| w == ["-c:v", "h264_nvenc"]));
-    assert!(nvenc_args.windows(2).any(|w| w == ["-f", "hls"]));
-
-    // 6. Software fallback
-    let sw_args = build_ffmpeg_args(&FfmpegInvocation {
-        source_stream: &stream,
-        mode: DeliveryMode::DELIVERY_MODE_VIDEO_TRANSCODE,
-        hw_accel: HardwareAccelKind::HARDWARE_ACCEL_KIND_NONE,
-        vaapi_device: "/dev/dri/renderD128",
-        max_video_bitrate_kbps: Some(4000),
-        max_height: 1080,
-        start_position_seconds: 0.0,
-        output_dir: out_dir,
-    });
-    assert!(!sw_args.iter().any(|a| a == "-hwaccel"));
-    assert!(sw_args.windows(2).any(|w| w == ["-c:v", "libx264"]));
-    assert!(sw_args.windows(2).any(|w| w == ["-vf", "scale=-2:1080"]));
-    assert!(sw_args.windows(2).any(|w| w == ["-b:v", "4000k"]));
-    assert!(sw_args.windows(2).any(|w| w == ["-f", "hls"]));
+    limits.preserve_hdr_metadata = false;
+    let video = plan_transform(&hdr, &client, &limits, &available);
+    assert_eq!(video.planned_mode, DELIVERY_MODE_VIDEO_TRANSCODE);
+    assert_eq!(video.planned_hw_accel, HARDWARE_ACCEL_KIND_NVENC);
+    assert!(!plan_transform(&hdr, &client, &limits, &[]).feasible);
+    client.subtitle_formats = vec!["webvtt".into()];
+    assert!(
+        plan_transform(&hdr, &client, &limits, &available)
+            .reason
+            .contains("preserve_ass_subtitles")
+    );
+    limits.allow_video_transcode = false;
+    assert!(!plan_transform(&hdr, &client, &limits, &available).feasible);
 }
 
-#[tokio::test]
-async fn start_concurrency_cap_and_stop_transform_session_lifecycle() {
-    let config = WorkerFfmpegConfig {
-        public_base_url: "https://worker.example.test".into(),
-        hw_accel: parse_hw_accel_list("vaapi,none").expect("valid hw list"),
-        max_concurrent_sessions: 2,
-        ..WorkerFfmpegConfig::dry_run()
-    };
-    let plugin = WorkerFfmpegPlugin::try_new(config).expect("valid worker");
-    let router = build_server_from_plugin(plugin.clone()).into_router();
-    let client = test_client(router);
-
-    // Session 1: Audio transcode
-    let s1 = client
-        .start_transform_session(StartTransformSessionRequest {
-            source_stream: MessageField::some(sample_stream(
-                "h264",
-                "flac",
-                HdrProfile::HDR_PROFILE_SDR,
-                1080,
-            )),
-            client: MessageField::some(browser_client(&["ass"], &[HdrProfile::HDR_PROFILE_SDR])),
-            limits: MessageField::some(permissive_limits()),
-            start_position_seconds: 0.0,
-            ..Default::default()
-        })
-        .await
-        .expect("session 1 starts")
-        .into_view()
-        .to_owned_message();
-    assert!(!s1.transform_session_id.is_empty());
-    assert_eq!(
-        s1.active_mode,
-        EnumValue::from(DeliveryMode::DELIVERY_MODE_AUDIO_TRANSCODE)
-    );
-    assert!(
-        s1.playlist_or_stream_url
-            .starts_with("https://worker.example.test/sessions/")
-    );
-    assert!(s1.playlist_or_stream_url.ends_with("/audio.mkv"));
-    assert_eq!(plugin.active_session_count().await, 1);
-    let argv1 = plugin
-        .session_argv(&s1.transform_session_id)
-        .await
-        .expect("argv recorded");
-    assert!(argv1.windows(2).any(|w| w == ["-c:v", "copy"]));
-    assert!(argv1.windows(2).any(|w| w == ["-c:a", "aac"]));
-
-    // Session 2: Video transcode (fills capacity 2/2)
-    let s2 = client
-        .start_transform_session(StartTransformSessionRequest {
-            source_stream: MessageField::some(sample_stream(
-                "hevc",
-                "aac",
-                HdrProfile::HDR_PROFILE_SDR,
-                1080,
-            )),
-            client: MessageField::some(browser_client(&["ass"], &[HdrProfile::HDR_PROFILE_SDR])),
-            limits: MessageField::some(permissive_limits()),
-            start_position_seconds: 30.0,
-            ..Default::default()
-        })
-        .await
-        .expect("session 2 starts")
-        .into_view()
-        .to_owned_message();
-    assert_ne!(s1.transform_session_id, s2.transform_session_id);
-    assert_eq!(
-        s2.active_mode,
-        EnumValue::from(DeliveryMode::DELIVERY_MODE_VIDEO_TRANSCODE)
-    );
-    assert!(s2.playlist_or_stream_url.ends_with("/index.m3u8"));
-    assert_eq!(plugin.active_session_count().await, 2);
-
-    // Session 3: Exceeds max_concurrent_sessions -> RESOURCE_EXHAUSTED
-    let err = client
-        .start_transform_session(StartTransformSessionRequest {
-            source_stream: MessageField::some(sample_stream(
-                "h264",
-                "aac",
-                HdrProfile::HDR_PROFILE_SDR,
-                1080,
-            )),
-            client: MessageField::some(browser_client(&["ass"], &[HdrProfile::HDR_PROFILE_SDR])),
-            limits: MessageField::some(permissive_limits()),
-            start_position_seconds: 0.0,
-            ..Default::default()
-        })
-        .await
-        .expect_err("third session must fail with RESOURCE_EXHAUSTED");
-    assert_eq!(err.code, ErrorCode::ResourceExhausted);
-
-    // Capabilities reflect active_sessions = 2
-    let caps = client
-        .get_transform_capabilities(GetTransformCapabilitiesRequest::default())
-        .await
-        .expect("capabilities while full")
-        .into_view()
-        .to_owned_message()
-        .capabilities
-        .into_option()
-        .expect("caps present");
-    assert_eq!(caps.active_sessions, 2);
-
-    // Stop session 1 -> capacity frees up and session 3 now succeeds
-    client
-        .stop_transform_session(StopTransformSessionRequest {
-            transform_session_id: s1.transform_session_id.clone(),
-            ..Default::default()
-        })
-        .await
-        .expect("stop session 1 succeeds");
-    assert_eq!(plugin.active_session_count().await, 1);
-
-    let s3 = client
-        .start_transform_session(StartTransformSessionRequest {
-            source_stream: MessageField::some(sample_stream(
-                "h264",
-                "aac",
-                HdrProfile::HDR_PROFILE_SDR,
-                1080,
-            )),
-            client: MessageField::some(browser_client(&["ass"], &[HdrProfile::HDR_PROFILE_SDR])),
-            limits: MessageField::some(permissive_limits()),
-            start_position_seconds: 0.0,
-            ..Default::default()
-        })
-        .await
-        .expect("session 3 succeeds after stop")
-        .into_view()
-        .to_owned_message();
-    assert_eq!(
-        s3.active_mode,
-        EnumValue::from(DeliveryMode::DELIVERY_MODE_LOSSLESS_REMUX)
-    );
-    assert!(s3.playlist_or_stream_url.ends_with("/remux.mkv"));
-
-    // Clean up remaining sessions
-    for id in [s2.transform_session_id, s3.transform_session_id] {
-        client
-            .stop_transform_session(StopTransformSessionRequest {
-                transform_session_id: id,
-                ..Default::default()
-            })
-            .await
-            .expect("stop succeeds");
+#[test]
+fn outputs_match_codec_container_and_client_support() {
+    let mut client = browser_client(&["ass"], &[HDR_PROFILE_SDR]);
+    client.video_codecs.push("av01".into());
+    let mut limits = permissive_limits();
+    limits.allow_audio_transcode = false;
+    for (v, a, container, expected) in [
+        ("h264", "aac", "mp4", Some(OutputFormat::Mp4)),
+        ("h264", "aac", "hls", Some(OutputFormat::Hls)),
+        ("av1", "opus", "webm", Some(OutputFormat::Webm)),
+        ("h264", "aac", "webm", None),
+        ("av1", "aac", "hls", None),
+        ("avc", "aac", "matroska", Some(OutputFormat::Matroska)),
+        ("avc", "aac", "unknown", None),
+    ] {
+        client.direct_containers = vec![container.into()];
+        assert_eq!(
+            plan_transform(
+                &sample_stream(v, a, HDR_PROFILE_SDR, 720),
+                &client,
+                &limits,
+                &[]
+            )
+            .output,
+            expected
+        );
     }
-    assert_eq!(plugin.active_session_count().await, 0);
 }
 
-#[tokio::test]
-async fn rejects_flag_injection_stream_urls_and_empty_stop_ids() {
-    let client = test_client(build_router(WorkerFfmpegConfig::dry_run()));
-
-    let mut bad_stream = sample_stream("h264", "aac", HdrProfile::HDR_PROFILE_SDR, 1080);
-    bad_stream.stream_url = "-f lavfi -i testsrc".into();
-
-    let err = client
-        .plan_transform(PlanTransformRequest {
-            source_stream: MessageField::some(bad_stream),
-            client: MessageField::some(browser_client(&["ass"], &[HdrProfile::HDR_PROFILE_SDR])),
-            limits: MessageField::some(permissive_limits()),
-            ..Default::default()
-        })
-        .await
-        .expect_err("leading-dash stream_url must be rejected");
-    assert_eq!(err.code, ErrorCode::InvalidArgument);
-
-    let stop_err = client
-        .stop_transform_session(StopTransformSessionRequest {
-            transform_session_id: "   ".into(),
-            ..Default::default()
-        })
-        .await
-        .expect_err("blank session id must be rejected");
-    assert_eq!(stop_err.code, ErrorCode::InvalidArgument);
-}
-
-#[tokio::test]
-async fn spawn_mode_reports_unavailable_and_cleans_up_on_missing_ffmpeg_binary() {
-    let tmp = tempfile::tempdir().expect("create temp work dir");
-    let config = WorkerFfmpegConfig {
-        ffmpeg_bin: "definitely-nonexistent-ffmpeg-binary-suyori-test".into(),
-        work_dir: tmp.path().to_path_buf(),
-        spawn_processes: true,
-        ..WorkerFfmpegConfig::default()
+#[test]
+fn encoder_commands_are_shell_free_and_use_only_the_relay() {
+    let mut spec = FfmpegInvocation {
+        input_port: 5050,
+        mode: DELIVERY_MODE_VIDEO_TRANSCODE,
+        output: OutputFormat::Hls,
+        hw_accel: HARDWARE_ACCEL_KIND_NONE,
+        vaapi_device: "/dev/dri/renderD128",
+        max_video_bitrate_kbps: Some(4500),
+        scale_height: Some(1080),
+        max_channels: 2,
+        tone_map: false,
+        start_position_seconds: 12.5,
+        output_dir: std::path::Path::new("/tmp/test with spaces"),
     };
-    let plugin = WorkerFfmpegPlugin::try_new(config).expect("valid config");
-    let client = test_client(build_server_from_plugin(plugin.clone()).into_router());
+    for (kind, codec) in [
+        ("none", "libx264"),
+        ("nvenc", "h264_nvenc"),
+        ("qsv", "h264_qsv"),
+        ("vaapi", "h264_vaapi"),
+    ] {
+        spec.hw_accel = parse_hw_accel_list(kind).unwrap()[0];
+        let args = build_ffmpeg_args(&spec);
+        for pair in [
+            ["-ss", "12.500"],
+            ["-i", "http://127.0.0.1:5050/input"],
+            ["-c:v", codec],
+            ["-maxrate", "4500k"],
+            ["-f", "hls"],
+        ] {
+            assert!(args.windows(2).any(|w| w == pair));
+        }
+        assert!(args.iter().any(|s| s.contains("scale=-2:1080")));
+        assert!(!args.iter().any(|s| s == "-headers"));
+        assert_eq!(args.last().unwrap(), "/tmp/test with spaces/index.m3u8");
+    }
+    spec.output = OutputFormat::Matroska;
+    for (mode, audio) in [
+        (DELIVERY_MODE_LOSSLESS_REMUX, "copy"),
+        (DELIVERY_MODE_AUDIO_TRANSCODE, "aac"),
+    ] {
+        spec.mode = mode;
+        let args = build_ffmpeg_args(&spec);
+        for pair in [
+            ["-c:a", audio],
+            ["-c:v", "copy"],
+            ["-c:s", "copy"],
+            ["-c:t", "copy"],
+            ["-map_chapters", "0"],
+        ] {
+            assert!(args.windows(2).any(|w| w == pair));
+        }
+    }
+}
 
-    let err = client
-        .start_transform_session(StartTransformSessionRequest {
-            source_stream: MessageField::some(sample_stream(
-                "h264",
-                "aac",
-                HdrProfile::HDR_PROFILE_SDR,
-                1080,
-            )),
-            client: MessageField::some(browser_client(&["ass"], &[HdrProfile::HDR_PROFILE_SDR])),
-            limits: MessageField::some(permissive_limits()),
-            start_position_seconds: 0.0,
-            ..Default::default()
-        })
-        .await
-        .expect_err("missing ffmpeg binary must fail with Unavailable");
-    assert_eq!(err.code, ErrorCode::Unavailable);
-    assert_eq!(plugin.active_session_count().await, 0);
-    let remaining: Vec<_> = std::fs::read_dir(tmp.path())
-        .expect("read temp dir")
-        .collect();
+#[test]
+fn settings_deny_unbounded_and_ambiguous_targets() {
+    assert!(WorkerFfmpegConfig::default().validate().is_err());
+    for bad in [
+        "file:///tmp/x",
+        "https://trusted.test/path",
+        "http://user@cdn.example.test",
+        "https://cdn.example.test?a=b",
+    ] {
+        assert!(
+            WorkerFfmpegConfig {
+                allowed_origins: vec![bad.into()],
+                ..settings()
+            }
+            .validate()
+            .is_err()
+        );
+    }
     assert!(
-        remaining.is_empty(),
-        "failed session dir must be cleaned up"
+        WorkerFfmpegConfig {
+            max_concurrent_sessions: 0,
+            ..settings()
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        WorkerFfmpegConfig {
+            session_ttl_secs: 0,
+            ..settings()
+        }
+        .validate()
+        .is_err()
     );
 }
 
 #[tokio::test]
-async fn health_check_fails_closed_when_ffmpeg_missing_and_degrades_in_dry_run() {
-    use suyori_contracts::suyori::common::v1::HealthState;
-    use suyori_contracts::suyori::plugin::v1::HealthCheckRequest;
-
-    let dry_transport = ServiceTransport::new(ConnectRpcService::new(build_router(
-        WorkerFfmpegConfig::dry_run(),
-    )));
-    let base_uri: Uri = "http://localhost".parse().expect("valid URI");
-    let cfg = ClientConfig::new(base_uri.clone()).with_protocol(Protocol::Connect);
-    let dry_health = PluginServiceClient::new(dry_transport, cfg.clone())
-        .health_check(HealthCheckRequest::default())
-        .await
-        .expect("dry-run health check")
-        .into_view()
-        .to_owned_message();
-    assert_eq!(
-        dry_health.state,
-        EnumValue::from(HealthState::HEALTH_STATE_DEGRADED)
-    );
-
-    let tmp = tempfile::tempdir().expect("temp dir");
-    let missing_cfg = WorkerFfmpegConfig {
-        ffmpeg_bin: "definitely-nonexistent-ffmpeg-binary-suyori-test".into(),
-        work_dir: tmp.path().to_path_buf(),
-        spawn_processes: true,
-        ..WorkerFfmpegConfig::default()
+async fn rpc_rejects_local_paths_untrusted_origins_and_unsafe_headers() {
+    let worker = WorkerFfmpegPlugin::try_new(settings()).unwrap();
+    let client = test_client(worker.server().into_router());
+    let mut req = PlanTransformRequest {
+        client: MessageField::some(browser_client(&["ass"], &[HDR_PROFILE_SDR])),
+        limits: MessageField::some(permissive_limits()),
+        ..Default::default()
     };
-    let missing_transport =
-        ServiceTransport::new(ConnectRpcService::new(build_router(missing_cfg)));
-    let missing_health = PluginServiceClient::new(missing_transport, cfg)
-        .health_check(HealthCheckRequest::default())
-        .await
-        .expect("missing-ffmpeg health check")
-        .into_view()
-        .to_owned_message();
+    let mut source = sample_stream("h264", "aac", HDR_PROFILE_SDR, 720);
+    for bad in [
+        "/etc/passwd",
+        "file:///tmp/movie",
+        "-f lavfi",
+        "https://cdn.example.test.org/video",
+        "http://cdn.example.test/video",
+        "https://cdn.example.test:8443/video",
+        "https://user@cdn.example.test/video",
+    ] {
+        source.stream_url = bad.into();
+        req.source_stream = MessageField::some(source.clone());
+        assert_eq!(
+            client.plan_transform(req.clone()).await.unwrap_err().code,
+            ErrorCode::InvalidArgument
+        );
+    }
+    source.stream_url = "https://cdn.example.test/movie".into();
+    for (name, value) in [
+        ("Host", "other.test"),
+        ("Cookie", "one\r\nTwo: another"),
+        ("Authorization", "bad\nvalue"),
+    ] {
+        source.required_headers.clear();
+        source.required_headers.insert(name.into(), value.into());
+        req.source_stream = MessageField::some(source.clone());
+        assert_eq!(
+            client.plan_transform(req.clone()).await.unwrap_err().code,
+            ErrorCode::InvalidArgument
+        );
+    }
     assert_eq!(
-        missing_health.state,
-        EnumValue::from(HealthState::HEALTH_STATE_UNHEALTHY)
+        client
+            .stop_transform_session(StopTransformSessionRequest::default())
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidArgument
+    );
+    assert_eq!(worker.active_session_count(), 0);
+}
+
+#[tokio::test]
+async fn missing_tools_fail_closed() {
+    use suyori_contracts::suyori::common::v1::HealthState;
+    use suyori_plugin_sdk::PluginLifecycle;
+    let worker = WorkerFfmpegPlugin::try_new(WorkerFfmpegConfig {
+        ffmpeg_bin: "nonexistent-ffmpeg".into(),
+        ..settings()
+    })
+    .unwrap();
+    assert_eq!(
+        worker.health_check().await.state,
+        HealthState::HEALTH_STATE_UNHEALTHY
     );
 }

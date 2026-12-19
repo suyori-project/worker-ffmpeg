@@ -1,0 +1,154 @@
+//! Bounded FFprobe metadata reads for actual input and produced media.
+use std::path::Path;
+use std::process::Stdio;
+
+use serde::Deserialize;
+use suyori_contracts::connectrpc::ConnectError;
+use suyori_contracts::suyori::common::v1::HdrProfile;
+use suyori_contracts::suyori::plugin::v1::MediaStreamDescriptor;
+use tokio::{io::AsyncReadExt, process::Command};
+
+use crate::{WorkerFfmpegConfig, command::input_args};
+
+const MAX_METADATA_BYTES: u64 = 1 << 20;
+const FIELDS: &str = "stream=index,codec_type,codec_name,width,height,color_transfer,channels:stream_disposition=attached_pic";
+
+#[derive(Deserialize)]
+pub(crate) struct Probe {
+    pub streams: Vec<Stream>,
+    #[serde(default)]
+    packets: Vec<Packet>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub(crate) struct Stream {
+    pub index: usize,
+    pub codec_type: String,
+    pub codec_name: String,
+    width: u32,
+    height: u32,
+    color_transfer: String,
+    pub channels: u32,
+    disposition: Disposition,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Disposition {
+    attached_pic: u32,
+}
+
+#[derive(Deserialize)]
+struct Packet {
+    stream_index: usize,
+    size: String,
+}
+
+impl Probe {
+    pub async fn source(cfg: &WorkerFfmpegConfig, port: u16) -> Result<Self, ConnectError> {
+        let mut command = Command::new(&cfg.ffprobe_bin);
+        command
+            .args(["-v", "error", "-show_entries", FIELDS, "-of", "json"])
+            .args(input_args(port));
+        Self::run(command).await
+    }
+
+    pub async fn output(cfg: &WorkerFfmpegConfig, path: &Path) -> Result<Self, ConnectError> {
+        let mut command = Command::new(&cfg.ffprobe_bin);
+        command
+            .args([
+                "-v",
+                "error",
+                "-protocol_whitelist",
+                "file",
+                "-read_intervals",
+                "%+#256",
+                "-show_entries",
+                &format!("{FIELDS}:packet=stream_index,size"),
+                "-of",
+                "json",
+                "-i",
+            ])
+            .arg(path);
+        let probe = Self::run(command).await?;
+        let video = probe.video()?;
+        if !probe
+            .packets
+            .iter()
+            .any(|p| p.stream_index == video.index && p.size.parse::<u64>().is_ok_and(|n| n > 0))
+        {
+            return Err(ConnectError::data_loss(
+                "transform did not emit video packets",
+            ));
+        }
+        Ok(probe)
+    }
+
+    async fn run(mut command: Command) -> Result<Self, ConnectError> {
+        let mut child = command
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|_| ConnectError::unavailable("cannot start ffprobe"))?;
+        let mut bytes = Vec::new();
+        let pipe = child
+            .stdout
+            .take()
+            .ok_or_else(|| ConnectError::internal("missing probe pipe"))?;
+        pipe.take(MAX_METADATA_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .await
+            .map_err(|_| ConnectError::unavailable("cannot read media metadata"))?;
+        if bytes.len() as u64 > MAX_METADATA_BYTES {
+            return Err(ConnectError::resource_exhausted("media metadata too large"));
+        }
+        if !child.wait().await.is_ok_and(|s| s.success()) {
+            return Err(ConnectError::unavailable(
+                "could not read a supported media stream",
+            ));
+        }
+        serde_json::from_slice(&bytes)
+            .map_err(|_| ConnectError::data_loss("invalid media metadata"))
+    }
+
+    fn video(&self) -> Result<&Stream, ConnectError> {
+        self.streams
+            .iter()
+            .find(|s| {
+                s.codec_type == "video"
+                    && s.disposition.attached_pic == 0
+                    && s.height != 0
+                    && s.width != 0
+                    && !s.codec_name.is_empty()
+            })
+            .ok_or_else(|| ConnectError::failed_precondition("no usable video track"))
+    }
+
+    pub fn audio(&self) -> Result<&Stream, ConnectError> {
+        self.streams
+            .iter()
+            .find(|s| s.codec_type == "audio" && !s.codec_name.is_empty())
+            .ok_or_else(|| ConnectError::failed_precondition("no usable audio track"))
+    }
+
+    pub fn describe(&self) -> Result<MediaStreamDescriptor, ConnectError> {
+        let video = self.video()?;
+        let audio = self.audio()?;
+        let hdr = match video.color_transfer.as_str() {
+            "smpte2084" => HdrProfile::HDR_PROFILE_HDR10,
+            "arib-std-b67" => HdrProfile::HDR_PROFILE_HLG,
+            _ => HdrProfile::HDR_PROFILE_SDR,
+        };
+        Ok(MediaStreamDescriptor {
+            width: video.width,
+            height: video.height,
+            video_codec: video.codec_name.clone(),
+            audio_codec: audio.codec_name.clone(),
+            hdr_profile: hdr.into(),
+            ..Default::default()
+        })
+    }
+}
