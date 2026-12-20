@@ -6,6 +6,7 @@ mod assets;
 mod command;
 mod config;
 mod http;
+mod inspection;
 mod lifecycle;
 mod plan;
 mod probe;
@@ -27,10 +28,12 @@ use suyori_contracts::connectrpc::{
 };
 use suyori_contracts::suyori::common::v1::DeliveryMode::*;
 use suyori_contracts::suyori::plugin::v1::{
-    GetTransformCapabilitiesRequest, GetTransformCapabilitiesResponse, PlanTransformRequest,
-    PlanTransformResponse, PlaybackTransformPluginService, PlaybackTransformPluginServiceExt,
-    PluginManifest, StartTransformSessionRequest, StartTransformSessionResponse,
-    StopTransformSessionRequest, StopTransformSessionResponse, TransformCapabilities,
+    GenerateTrickplayRequest, GenerateTrickplayResponse, GetTransformCapabilitiesRequest,
+    GetTransformCapabilitiesResponse, PlanTransformRequest, PlanTransformResponse,
+    PlaybackTransformPluginService, PlaybackTransformPluginServiceExt, PluginManifest,
+    ProbeMediaRequest, ProbeMediaResponse, StartTransformSessionRequest,
+    StartTransformSessionResponse, StopTransformSessionRequest, StopTransformSessionResponse,
+    TransformCapabilities,
 };
 use suyori_plugin_sdk::PluginServer;
 use tokio::sync::{Mutex, Semaphore};
@@ -46,6 +49,7 @@ struct Inner {
     manifest: PluginManifest,
     key: [u8; 32],
     slots: Arc<Semaphore>,
+    probes: Semaphore,
     sessions: Mutex<HashMap<String, session::Session>>,
     reaper: OnceLock<()>,
 }
@@ -63,6 +67,7 @@ impl WorkerFfmpegPlugin {
         let slots = Arc::new(Semaphore::new(config.max_concurrent_sessions as usize));
         Ok(Self {
             inner: Arc::new(Inner {
+                probes: Semaphore::new(config.max_concurrent_sessions as usize),
                 config,
                 manifest: lifecycle::build_manifest()?,
                 key: rand::random(),
@@ -93,18 +98,40 @@ impl WorkerFfmpegPlugin {
     /// Revoke all session URLs, cancel outstanding operations and release files.
     pub async fn shutdown(&self) {
         self.inner.slots.close();
+        self.inner.probes.close();
         self.inner.sessions.lock().await.clear();
     }
 }
 
 impl PlaybackTransformPluginService for WorkerFfmpegPlugin {
+    async fn probe_media<'a>(
+        &'a self,
+        _ctx: RequestContext,
+        request: ServiceRequest<'_, ProbeMediaRequest>,
+    ) -> ServiceResult<impl Encodable<ProbeMediaResponse> + Send + use<'a>> {
+        self.inspect(request.to_owned_message())
+            .await
+            .map(Response::new)
+    }
+
+    async fn generate_trickplay<'a>(
+        &'a self,
+        _ctx: RequestContext,
+        request: ServiceRequest<'_, GenerateTrickplayRequest>,
+    ) -> ServiceResult<impl Encodable<GenerateTrickplayResponse> + Send + use<'a>> {
+        self.generate(request.to_owned_message())
+            .await
+            .map(Response::new)
+    }
+
     async fn get_transform_capabilities<'a>(
         &'a self,
         _ctx: RequestContext,
         _request: ServiceRequest<'_, GetTransformCapabilitiesRequest>,
     ) -> ServiceResult<impl Encodable<GetTransformCapabilitiesResponse> + Send + use<'a>> {
         let cfg = &self.inner.config;
-        let hardware = available_encoders(cfg).await;
+        let (hardware, tools) =
+            tokio::join!(available_encoders(cfg), lifecycle::tools_available(cfg));
         let mut modes = vec![
             DELIVERY_MODE_LOSSLESS_REMUX.into(),
             DELIVERY_MODE_AUDIO_TRANSCODE.into(),
@@ -122,6 +149,8 @@ impl PlaybackTransformPluginService for WorkerFfmpegPlugin {
                 preserves_chapters: true,
                 max_concurrent_sessions: cfg.max_concurrent_sessions,
                 active_sessions: self.active_session_count() as u32,
+                supports_probe_media: tools,
+                supports_generate_trickplay: tools,
                 ..Default::default()
             }),
             ..Default::default()

@@ -187,7 +187,7 @@ impl Extraction {
     }
 }
 
-fn is_font(s: &Stream) -> bool {
+pub(crate) fn is_font(s: &Stream) -> bool {
     s.codec_type == "attachment"
         && (matches!(s.codec_name.as_str(), "ttf" | "otf")
             || matches!(

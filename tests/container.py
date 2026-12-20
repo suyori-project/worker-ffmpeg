@@ -13,6 +13,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urljoin
 from urllib.request import Request, urlopen
 import uuid
+import inspection
 
 ENGINE = os.environ.get("CONTAINER_ENGINE", "docker")
 IMAGE = sys.argv[1] if len(sys.argv) > 1 else "suyori-worker:test"
@@ -55,12 +56,24 @@ def media(path):
         "-attach", str(otf), "-metadata:s:t:1", "mimetype=application/vnd.ms-opentype",
         "-metadata:s:t:1", "filename=display.otf", str(path / "styled.mkv"))
     (path / "invalid.mkv").write_bytes(b"invalid media")
+    inspection.fixture(path, run)
     (path / "nginx.conf").write_text("""
+log_format ranges '$status $http_range $body_bytes_sent';
 server {
     listen 8080;
     root /media;
     access_log off;
     location = /redirect { return 302 /sample.mkv; }
+    location = /probe.mkv {
+        if ($http_x_fixture != worker) { return 403; }
+        if ($http_range !~ "^bytes=[0-9]+-[0-9]+$") { return 400; }
+        access_log /tmp/probe-ranges ranges;
+        alias /media/multi.mkv;
+    }
+    location = /ignored { max_ranges 0; alias /media/multi.mkv; }
+    location = /bad-range { add_header Content-Range 'bytes 5-5/50'; return 206 x; }
+    location = /slow { limit_rate 2048; alias /media/multi.mkv; }
+    location = /large { alias /media/large.mkv; access_log /tmp/large-ranges ranges; }
     location / { if ($http_x_fixture != worker) { return 403; } }
 }
 """)
@@ -99,7 +112,7 @@ class Stack:
         self.base = f"http://127.0.0.1:{self.port}"
 
     @contextlib.contextmanager
-    def containers(self, path):
+    def containers(self, path, *, output_budget=8 << 30):
         engine("network", "create", self.network)
         try:
             engine("run", "-d", "--name", self.origin,
@@ -113,6 +126,7 @@ class Stack:
                    "-e", f"SUYORI_WORKER_PUBLIC_BASE_URL={self.base}",
                    "-e", "SUYORI_WORKER_ALLOWED_ORIGINS=http://source:8080",
                    "-e", "SUYORI_WORKER_MAX_SESSIONS=1",
+                   "-e", f"SUYORI_WORKER_MAX_OUTPUT_BYTES={output_budget}",
                    "-e", "SUYORI_WORKER_SESSION_TTL_SECS=10", IMAGE)
             self.ready()
             yield
@@ -316,6 +330,7 @@ def main():
     with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as out:
         media(Path(tmp))
         with stack.containers(Path(tmp)):
+            inspection.check(stack, Path(tmp), Path(out), engine, fetch, SCRATCH)
             os.environ["WORKER_FIXTURE_ENDPOINT"] = stack.base
             run("cargo", "run", "--locked", "--example", "conformance")
             stack.empty()
@@ -340,6 +355,8 @@ def main():
             stack.empty()
             stack.stop(stack.start())
             print("PASS bad input, rejected redirect, expiry, restart and recovery")
+        with stack.containers(Path(tmp), output_budget=1024):
+            inspection.scratch_failure(stack)
 
 
 if __name__ == "__main__":

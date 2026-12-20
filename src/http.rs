@@ -51,8 +51,10 @@ impl WorkerFfmpegPlugin {
         if session.expires <= Instant::now() {
             return None;
         }
-        let (mime, preview) = if let Some(mime) = Preview::mime(filename) {
-            (mime, Some(session.preview.clone()?))
+        let (mime, preview) = if let (Some(mime), Some(render)) =
+            (Preview::mime(filename), session.preview.as_ref())
+        {
+            (mime, Some(render.clone()))
         } else {
             (session.content_type(filename)?, None)
         };

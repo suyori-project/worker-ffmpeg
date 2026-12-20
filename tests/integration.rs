@@ -8,7 +8,7 @@ use suyori_contracts::suyori::common::v1::{
 use suyori_contracts::suyori::plugin::v1::{
     GetManifestRequest, GetTransformCapabilitiesRequest, MediaStreamDescriptor,
     PlanTransformRequest, PlaybackTransformPluginServiceClient, PluginCategory,
-    PluginServiceClient, StopTransformSessionRequest, TransformPolicyLimits,
+    PluginServiceClient, ProbeMediaRequest, StopTransformSessionRequest, TransformPolicyLimits,
 };
 use suyori_plugin_sdk::conformance::assert_plugin_conformance;
 use suyori_worker_ffmpeg::{
@@ -357,13 +357,40 @@ async fn rpc_rejects_local_paths_untrusted_origins_and_unsafe_headers() {
 async fn missing_tools_fail_closed() {
     use suyori_contracts::suyori::common::v1::HealthState;
     use suyori_plugin_sdk::PluginLifecycle;
-    let worker = WorkerFfmpegPlugin::try_new(WorkerFfmpegConfig {
-        ffmpeg_bin: "nonexistent-ffmpeg".into(),
-        ..settings()
-    })
-    .unwrap();
-    assert_eq!(
-        worker.health_check().await.state,
-        HealthState::HEALTH_STATE_UNHEALTHY
-    );
+    for config in [
+        WorkerFfmpegConfig {
+            ffmpeg_bin: "nonexistent-ffmpeg".into(),
+            ..settings()
+        },
+        WorkerFfmpegConfig {
+            ffprobe_bin: "nonexistent-ffprobe".into(),
+            ..settings()
+        },
+    ] {
+        let worker = WorkerFfmpegPlugin::try_new(config).unwrap();
+        assert_eq!(
+            worker.health_check().await.state,
+            HealthState::HEALTH_STATE_UNHEALTHY
+        );
+        let client = test_client(worker.server().into_router());
+        let caps = client
+            .get_transform_capabilities(GetTransformCapabilitiesRequest::default())
+            .await
+            .unwrap()
+            .into_view()
+            .to_owned_message()
+            .capabilities
+            .into_option()
+            .unwrap();
+        assert!(!caps.supports_probe_media && !caps.supports_generate_trickplay);
+        let request = ProbeMediaRequest {
+            source_stream: Some(sample_stream("h264", "aac", HDR_PROFILE_SDR, 720)).into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            client.probe_media(request).await.unwrap_err().code,
+            ErrorCode::Unavailable
+        );
+        assert_eq!(worker.active_session_count(), 0);
+    }
 }

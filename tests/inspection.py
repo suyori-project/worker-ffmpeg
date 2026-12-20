@@ -1,0 +1,172 @@
+"""Direct-play inspection and preview tests using the production worker image."""
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+import json
+import re
+import subprocess
+import time
+from urllib.parse import urljoin
+
+
+def fixture(path, run):
+    run("ffmpeg", "-nostdin", "-v", "error", "-filter_threads", "1",
+        "-f", "lavfi", "-i", "testsrc2=duration=6:size=192x108:rate=24",
+        "-threads", "1", "-c:v", "libx264", "-pix_fmt", "yuv420p10le",
+        "-vf", "setparams=color_trc=smpte2084:color_primaries=bt2020:colorspace=bt2020nc",
+        str(path / "hdr.mkv"))
+    run("ffmpeg", "-nostdin", "-v", "error", "-filter_threads", "1",
+        "-f", "lavfi", "-i", "testsrc2=duration=6:size=192x108:rate=24",
+        "-threads", "1", "-c:v", "libvpx", "-deadline", "realtime",
+        str(path / "video.webm"))
+    run("ffmpeg", "-nostdin", "-v", "error", "-i", str(path / "styled.mkv"),
+        "-f", "lavfi", "-i", "sine=frequency=880:duration=10",
+        "-map", "0:v:0", "-map", "0:a:0", "-map", "1:a:0", "-map", "0:s", "-map", "0:t",
+        "-c", "copy", "-c:a:1", "flac", "-ac:a:1", "2",
+        "-metadata:s:a:0", "language=jpn", "-metadata:s:a:0", "title=Main",
+        "-metadata:s:a:1", "language=eng", "-metadata:s:a:1", "title=Dub",
+        "-disposition:a:0", "default", "-disposition:a:1", "0",
+        "-disposition:s:0", "forced+default", "-disposition:s:1", "hearing_impaired",
+        str(path / "multi.mkv"))
+    # A sparse tail makes the input larger than the probe budget.
+    with (path / "large.mkv").open("wb") as dest:
+        dest.write((path / "multi.mkv").read_bytes())
+        dest.truncate(32 << 20)
+
+
+def request(file="multi.mkv", **fields):
+    return {"sourceStream": {"streamUrl": "http://source:8080/" + file,
+                             "requiredHeaders": {"X-Fixture": "worker"},
+                             "supportsByteRange": True, **fields}}
+
+
+def expiry(seconds):
+    return datetime.fromtimestamp(time.time() + seconds, timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def ranges(stack, engine, name, size):
+    rows = engine("exec", stack.origin, "cat", "/tmp/" + name + "-ranges").splitlines()
+    assert 2 <= len(rows) <= 32
+    total = 0
+    for row in rows:
+        match = re.fullmatch(r"206 bytes=(\d+)-(\d+) (\d+)", row)
+        assert match
+        start, end, sent = map(int, match.groups())
+        assert 0 < end - start + 1 == sent <= 512 << 10
+        total += sent
+    assert total <= (size * 7) // 8 and total <= 8 << 20
+
+
+def inspect(stack, path, engine):
+    capabilities = stack.rpc("GetTransformCapabilities", {})["capabilities"]
+    assert capabilities["supportsProbeMedia"] and capabilities["supportsGenerateTrickplay"]
+    details = stack.rpc("ProbeMedia", request("probe.mkv", videoCodec="av1", container="mp4"))
+    assert details["container"] == "mkv" and details["videoCodec"] == "h264"
+    assert (details["width"], details["height"], details["bitDepth"]) == (320, 180, 8)
+    assert 9.9 < details["durationSeconds"] < 10.1 and "hdrProfile" not in details
+    first, second = details["audioTracks"]
+    assert first == {"streamIndex": 1, "codec": "aac", "channels": 1, "language": "jpn",
+                     "title": "Main", "isDefault": True}
+    assert second == {"streamIndex": 2, "codec": "flac", "channels": 2, "language": "eng",
+                      "title": "Dub"}
+    styled, caption = details["subtitleTracks"]
+    assert styled == {"streamIndex": 3, "codec": "ass", "language": "eng",
+                      "title": "Styled subtitle", "forced": True, "isDefault": True}
+    assert caption["codec"] == "webvtt" and caption["streamIndex"] == 4 and caption["hearingImpaired"]
+    assert details["attachmentCount"] == details["embeddedFontCount"] == 2
+    assert all(s not in json.dumps(details) for s in ("http://", "X-Fixture", "sessionId"))
+    assert stack.rpc("ProbeMedia", request("large"))["audioTracks"] == details["audioTracks"]
+    ranges(stack, engine, "probe", (path / "multi.mkv").stat().st_size)
+    ranges(stack, engine, "large", (path / "large.mkv").stat().st_size)
+    hdr = stack.rpc("ProbeMedia", request("hdr.mkv"))
+    assert hdr["bitDepth"] == 10 and hdr["hdrProfile"] == "HDR_PROFILE_HDR10"
+    assert not hdr.get("audioTracks") and not hdr.get("subtitleTracks")
+    webm = stack.rpc("ProbeMedia", request("video.webm"))
+    assert webm["container"] == "webm" and webm["videoCodec"] == "vp8"
+    stack.empty()
+    print("PASS bounded HTTP ranges, 10-bit HDR, WebM, two audio tracks, ASS, WebVTT and two fonts")
+
+
+def failures(stack):
+    for name in ("ProbeMedia", "GenerateTrickplay"):
+        stack.rpc(name, {}, "invalid_argument")
+        stack.rpc(name, request(streamUrl="file:///etc/passwd"), "invalid_argument")
+        stack.rpc(name, request(streamUrl="https://example.invalid/"), "invalid_argument")
+        stack.rpc(name, request(requiredHeaders={"Range": "bytes=0-"}), "invalid_argument")
+        stack.rpc(name, request(expiresAt=expiry(-60)), "failed_precondition")
+        stack.rpc(name, request("invalid.mkv"), "unavailable")
+    for key, value in (("intervalSeconds", 0), ("tileWidth", 0), ("tileHeight", 10000)):
+        stack.rpc("GenerateTrickplay", {**request(), key: value}, "invalid_argument")
+    for file, code in (("ignored", "failed_precondition"), ("bad-range", "data_loss"),
+                       ("redirect", "failed_precondition")):
+        stack.rpc("ProbeMedia", request(file), code)
+    started = time.monotonic()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(stack.rpc, "ProbeMedia", request("slow"), "deadline_exceeded")
+        time.sleep(1)
+        stack.rpc("ProbeMedia", request(), "resource_exhausted")
+        pending.result()
+    assert 7 <= time.monotonic() - started < 13
+    stack.rpc("GenerateTrickplay", request("slow", expiresAt=expiry(1)), "deadline_exceeded")
+    stack.empty()
+    assert stack.rpc("ProbeMedia", request())["container"] == "mkv"
+    print("PASS denied inputs, range integrity, capacity, deadlines and recovery")
+
+
+def previews(stack, dest, engine, fetch, scratch):
+    result = stack.rpc("GenerateTrickplay", {**request(), "intervalSeconds": 2,
+                                            "tileWidth": 128, "tileHeight": 72})
+    sheet = result["trickplay"]
+    assert result["transformSessionId"] and result["expiresAt"]
+    assert (sheet["tileWidth"], sheet["tileHeight"], sheet["intervalSeconds"]) == (128, 72, 2)
+    assert sorted(engine("exec", stack.worker, "find", scratch, "-type", "f",
+                         "-exec", "basename", "{}", ";").splitlines()) == ["preview.jpg", "trickplay.vtt"]
+    stack.rpc("GenerateTrickplay", request(), "resource_exhausted")
+    stack.start(code="resource_exhausted")
+    vtt, sprite = sheet["vttUrl"], sheet["spriteUrls"][0]
+    headers, body = fetch(vtt)
+    assert headers["Content-Type"].startswith("text/vtt") and body.startswith(b"WEBVTT")
+    assert b"00:00:02.000 --> 00:00:04.000\npreview.jpg#xywh=128,0,128,72" in body
+    assert urljoin(vtt, "preview.jpg") == sprite
+    headers, jpeg = fetch(sprite)
+    assert headers["Content-Type"] == "image/jpeg" and headers["Cache-Control"] == "private, no-store"
+    assert jpeg.startswith(b"\xff\xd8") and jpeg.endswith(b"\xff\xd9")
+    path = dest / "direct.jpg"
+    path.write_bytes(jpeg)
+    pixels = subprocess.check_output(["ffmpeg", "-v", "error", "-i", str(path), "-filter_threads",
+                                      "1", "-f", "rawvideo", "-pix_fmt", "gray", "-"])
+    stride = sheet["columns"] * 128
+    assert len(pixels) == stride * sheet["rows"] * 72
+    tiles = [b"".join(pixels[x:x+128] for x in range(offset, stride * 72, stride))
+             for offset in (0, 128)]
+    assert tiles[0] != tiles[1] and min(map(max, tiles)) > 100
+    fetch(urljoin(vtt, "stream.mp4"), status=404)
+    fetch(vtt.rsplit("/", 2)[0] + "/bad/trickplay.vtt", status=404)
+    for _ in range(2):
+        stack.rpc("StopTransformSession", {"transformSessionId": result["transformSessionId"]})
+    for url in (vtt, sprite):
+        fetch(url, status=404)
+    stack.empty()
+    limit = expiry(3)
+    short = stack.rpc("GenerateTrickplay", request(expiresAt=limit))
+    assert datetime.fromisoformat(short["expiresAt"].replace("Z", "+00:00")) == datetime.fromisoformat(
+        limit.replace("Z", "+00:00"))
+    assert short["trickplay"]["tileWidth"] == 160
+    fetch(short["trickplay"]["vttUrl"])
+    time.sleep(4.1)
+    fetch(short["trickplay"]["vttUrl"], status=404)
+    fetch(short["trickplay"]["spriteUrls"][0], status=404)
+    stack.empty()
+    print("PASS ready direct-play previews, decoded JPEG tiles, signed URLs, release and source expiry")
+
+
+def check(stack, path, dest, engine, fetch, scratch):
+    inspect(stack, path, engine)
+    failures(stack)
+    previews(stack, dest, engine, fetch, scratch)
+
+
+def scratch_failure(stack):
+    stack.rpc("GenerateTrickplay", request(), "resource_exhausted")
+    stack.empty()
+    assert stack.rpc("ProbeMedia", request())["container"] == "mkv"
+    print("PASS preview output budget, temporary directory cleanup and probe recovery")
