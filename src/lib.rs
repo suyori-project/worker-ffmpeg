@@ -8,6 +8,7 @@ mod config;
 mod http;
 mod inspection;
 mod lifecycle;
+mod metrics;
 mod plan;
 mod probe;
 mod process;
@@ -50,6 +51,7 @@ struct Inner {
     key: [u8; 32],
     slots: Arc<Semaphore>,
     probes: Semaphore,
+    metrics: metrics::Metrics,
     sessions: Mutex<HashMap<String, session::Session>>,
     reaper: OnceLock<()>,
 }
@@ -68,6 +70,7 @@ impl WorkerFfmpegPlugin {
         Ok(Self {
             inner: Arc::new(Inner {
                 probes: Semaphore::new(config.max_concurrent_sessions as usize),
+                metrics: metrics::Metrics::default(),
                 config,
                 manifest: lifecycle::build_manifest()?,
                 key: rand::random(),
@@ -90,9 +93,10 @@ impl WorkerFfmpegPlugin {
             .register(move |router| Arc::new(worker).register(router))
     }
 
-    /// Serve ConnectRPC and the corresponding signed session URLs on one port.
+    /// Serve internal RPCs and metrics alongside the signed media routes.
     pub fn router(&self) -> suyori_plugin_sdk::axum::Router {
-        self.server().with_http_routes(self.media_router())
+        self.server()
+            .with_http_routes(self.media_router().merge(self.metrics_router()))
     }
 
     /// Revoke all session URLs, cancel outstanding operations and release files.
@@ -109,9 +113,9 @@ impl PlaybackTransformPluginService for WorkerFfmpegPlugin {
         _ctx: RequestContext,
         request: ServiceRequest<'_, ProbeMediaRequest>,
     ) -> ServiceResult<impl Encodable<ProbeMediaResponse> + Send + use<'a>> {
-        self.inspect(request.to_owned_message())
-            .await
-            .map(Response::new)
+        let result = self.inspect(request.to_owned_message()).await;
+        self.inner.metrics.probe.observe(result.is_ok());
+        result.map(Response::new)
     }
 
     async fn generate_trickplay<'a>(
@@ -119,9 +123,9 @@ impl PlaybackTransformPluginService for WorkerFfmpegPlugin {
         _ctx: RequestContext,
         request: ServiceRequest<'_, GenerateTrickplayRequest>,
     ) -> ServiceResult<impl Encodable<GenerateTrickplayResponse> + Send + use<'a>> {
-        self.generate(request.to_owned_message())
-            .await
-            .map(Response::new)
+        let result = self.generate(request.to_owned_message()).await;
+        self.inner.metrics.preview.observe(result.is_ok());
+        result.map(Response::new)
     }
 
     async fn get_transform_capabilities<'a>(
@@ -195,9 +199,9 @@ impl PlaybackTransformPluginService for WorkerFfmpegPlugin {
         _ctx: RequestContext,
         request: ServiceRequest<'_, StartTransformSessionRequest>,
     ) -> ServiceResult<impl Encodable<StartTransformSessionResponse> + Send + use<'a>> {
-        self.start(request.to_owned_message())
-            .await
-            .map(Response::new)
+        let result = self.start(request.to_owned_message()).await;
+        self.inner.metrics.start.observe(result.is_ok());
+        result.map(Response::new)
     }
 
     async fn stop_transform_session<'a>(
@@ -207,12 +211,15 @@ impl PlaybackTransformPluginService for WorkerFfmpegPlugin {
     ) -> ServiceResult<impl Encodable<StopTransformSessionResponse> + Send + use<'a>> {
         let req = request.to_owned_message();
         let id = req.transform_session_id.trim();
-        if id.is_empty() {
-            return Err(ConnectError::invalid_argument(
+        let result = if id.is_empty() {
+            Err(ConnectError::invalid_argument(
                 "transform_session_id required",
-            ));
-        }
-        self.inner.sessions.lock().await.remove(id);
-        Ok(Response::new(StopTransformSessionResponse::default()))
+            ))
+        } else {
+            self.inner.sessions.lock().await.remove(id);
+            Ok(StopTransformSessionResponse::default())
+        };
+        self.inner.metrics.stop.observe(result.is_ok());
+        result.map(Response::new)
     }
 }

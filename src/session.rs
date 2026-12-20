@@ -98,7 +98,10 @@ impl WorkerFfmpegPlugin {
             .slots
             .clone()
             .try_acquire_owned()
-            .map_err(|_| ConnectError::resource_exhausted("transform capacity reached"))
+            .map_err(|error| {
+                self.inner.metrics.rejected_playback(error);
+                ConnectError::resource_exhausted("transform capacity reached")
+            })
     }
 
     pub(crate) async fn publish(&self, id: String, session: Session) -> Result<(), ConnectError> {
@@ -276,8 +279,14 @@ impl WorkerFfmpegPlugin {
                 live: running.then(|| Arc::downgrade(&process.relay)),
                 offset: req.start_position_seconds,
             };
-            let (preview, sheet, task) =
-                Preview::new(cfg, duration, &base, session.dir.path(), video);
+            let (preview, sheet, task) = Preview::new(
+                cfg,
+                duration,
+                &base,
+                session.dir.path(),
+                video,
+                self.inner.metrics.lazy_preview.clone(),
+            );
             session.preview = Some(preview);
             session.tasks.push(task);
             sheet
