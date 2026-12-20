@@ -88,15 +88,19 @@ fn tag(raw: &str, limit: usize) -> Option<String> {
 }
 
 impl Stream {
-    fn bit_depth(&self) -> Option<u32> {
-        if let Some(depth) = self
+    pub(crate) fn bit_depth(&self) -> Option<u32> {
+        let raw = self
             .bits_per_raw_sample
             .parse()
             .ok()
-            .filter(|d| (1..=32).contains(d))
-        {
-            return Some(depth);
+            .filter(|d| (1..=32).contains(d));
+        match (raw, self.pixel_depth()) {
+            (Some(a), Some(b)) if a != b => None,
+            (sample, format) => sample.or(format),
         }
+    }
+
+    fn pixel_depth(&self) -> Option<u32> {
         // Not all decoders set bits_per_raw_sample. Match known pixel formats,
         // never a bare number such as the chroma subsampling in yuv420p.
         let format = self
@@ -111,13 +115,29 @@ impl Stream {
             "p012" => Some(12),
             "p016" => Some(16),
             _ => {
-                let (_, bits) = format.rsplit_once('p')?;
-                bits.parse().ok().filter(|d| (8..=16).contains(d))
+                let (family, bits) = format.rsplit_once('p')?;
+                if !matches!(
+                    family,
+                    "yuv420"
+                        | "yuv422"
+                        | "yuv444"
+                        | "yuv440"
+                        | "yuva420"
+                        | "yuva422"
+                        | "yuva444"
+                        | "gbr"
+                        | "gbra"
+                ) {
+                    return None;
+                }
+                bits.parse()
+                    .ok()
+                    .filter(|d| matches!(d, 9 | 10 | 12 | 14 | 16))
             }
         }
     }
 
-    fn dynamic_range(&self) -> (Option<HdrProfile>, Option<DolbyVisionProfile>) {
+    pub(super) fn dynamic_range(&self) -> (Option<HdrProfile>, Option<DolbyVisionProfile>) {
         use DolbyVisionProfile::*;
         use HdrProfile::*;
 
@@ -173,6 +193,27 @@ mod tests {
         assert!(data.duration_seconds.is_none() && data.hdr_profile.is_none());
         assert!(data.audio_tracks[0].language.is_none() && data.audio_tracks[0].channels.is_none());
         assert_eq!((data.attachment_count, data.embedded_font_count), (1, 0));
+    }
+
+    #[test]
+    fn depth_requires_trusted_fields_and_consistent_measurements() {
+        for (format, raw, expected) in [
+            ("yuv420p", "8", Some(8)),
+            ("p010le", "", Some(10)),
+            ("yuv420p10le", "10", Some(10)),
+            ("yuv422p12be", "", Some(12)),
+            ("", "10", Some(10)),
+            ("yuv420p10le", "8", None),
+            ("unsupportedp10", "0", None),
+            ("", "", None),
+        ] {
+            let stream = Stream {
+                pix_fmt: format.into(),
+                bits_per_raw_sample: raw.into(),
+                ..Default::default()
+            };
+            assert_eq!(stream.bit_depth(), expected);
+        }
     }
 
     #[test]

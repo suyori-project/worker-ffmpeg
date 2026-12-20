@@ -21,7 +21,7 @@ use crate::{
     FfmpegInvocation, Inner, OutputFormat, WorkerFfmpegConfig, WorkerFfmpegPlugin,
     assets::{Extraction, Files},
     command::{available_encoders, session_args},
-    plan::is_hdr_profile,
+    plan::{accepts_depth, is_hdr_profile},
     plan_transform,
     probe::Probe,
     process::Running,
@@ -165,6 +165,15 @@ impl WorkerFfmpegPlugin {
             // Never silently demote an HDR hint when a container omits transfer tags.
             media.hdr_profile = hdr.into();
         }
+        if !accepts_depth(&client, &media.video_codec, input.video()?.bit_depth()) {
+            limits.allow_lossless_remux = false;
+            limits.allow_audio_transcode = false;
+            if !limits.allow_video_transcode {
+                return Err(ConnectError::failed_precondition(
+                    "video copy cannot meet the client bit-depth limit",
+                ));
+            }
+        }
         if client.max_audio_channels > 0 && input.audio()?.channels > client.max_audio_channels {
             limits.allow_lossless_remux = false;
         }
@@ -231,7 +240,13 @@ impl WorkerFfmpegPlugin {
         } else {
             path
         };
-        let mut output = Probe::output(cfg, &probe_path).await?.describe()?;
+        let produced = Probe::output(cfg, &probe_path).await?;
+        let mut output = produced.describe()?;
+        if !accepts_depth(&client, &output.video_codec, produced.video()?.bit_depth()) {
+            return Err(ConnectError::failed_precondition(
+                "cannot verify output within the client bit-depth limit",
+            ));
+        }
         if plan.planned_mode != DeliveryMode::DELIVERY_MODE_VIDEO_TRANSCODE
             && limits.preserve_hdr_metadata
             && media.hdr_profile != output.hdr_profile
