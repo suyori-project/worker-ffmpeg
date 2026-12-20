@@ -13,6 +13,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urljoin
 from urllib.request import Request, urlopen
 import uuid
+import compatibility
 import inspection
 import metrics
 
@@ -58,6 +59,7 @@ def media(path):
         "-metadata:s:t:1", "filename=display.otf", str(path / "styled.mkv"))
     (path / "invalid.mkv").write_bytes(b"invalid media")
     inspection.fixture(path, run)
+    compatibility.fixture(path, run)
     (path / "nginx.conf").write_text("""
 log_format ranges '$status $http_range $body_bytes_sent';
 server {
@@ -345,6 +347,7 @@ def main():
             files(stack, Path(out))
             hls(stack, Path(out))
             assets(stack, Path(out))
+            compatibility.check(stack, Path(tmp), Path(out), fetch, decode, fixture_fonts)
             result = stack.start("styled.mkv")
             fetch(result["trickplay"]["spriteUrls"][0])
             time.sleep(11.3)

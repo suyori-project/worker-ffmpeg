@@ -241,11 +241,10 @@ impl Probe {
     pub fn describe(&self) -> Result<MediaStreamDescriptor, ConnectError> {
         let video = self.video()?;
         let audio = self.audio()?;
-        let hdr = match video.color_transfer.as_str() {
-            "smpte2084" => HdrProfile::HDR_PROFILE_HDR10,
-            "arib-std-b67" => HdrProfile::HDR_PROFILE_HLG,
-            _ => HdrProfile::HDR_PROFILE_SDR,
-        };
+        let hdr = video
+            .dynamic_range()
+            .0
+            .unwrap_or(HdrProfile::HDR_PROFILE_SDR);
         Ok(MediaStreamDescriptor {
             width: video.width,
             height: video.height,

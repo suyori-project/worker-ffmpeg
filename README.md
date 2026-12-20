@@ -38,7 +38,9 @@ Compare `suyori_worker_slots_in_use` with `suyori_worker_slots` for each `pool`.
 
 The worker probes actual source tracks and checks the output for video packets. It selects the first video and audio tracks. It serves completed fragmented MP4, Matroska or WebM files with HTTP range support. File startup includes time to produce the complete file, so set the core plugin timeout accordingly. Clients that support HLS can advertise `hls` for progressive H.264 video transcodes. A playable playlist and first segment must exist before the session is returned.
 
-HDR re-encoding is refused when metadata preservation is required. Clients should advertise the codecs their installed decoder actually supports.
+For the web client with the `html5-video` engine, the worker prefers compatible WebM or MP4 output. It uses Matroska only for VP9 or AV1 with Opus. Native players can still request Matroska to keep supported embedded tracks.
+
+`PlanTransform` uses the supplied descriptor. `StartTransformSession` checks the actual video before copying and verifies the result before publishing. A positive `max_bit_depth` requires a known depth within that limit. Zero leaves the limit unspecified. The built-in web player also requires H.264 at 8 bits or less. When copy is unsafe, the worker can encode H.264 only if policy permits it. HDR re-encoding is refused when metadata preservation is required.
 
 ## Inspecting a source and previewing direct playback
 

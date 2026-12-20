@@ -67,8 +67,8 @@ impl TransformPlan {
     }
 }
 
-/// Select remux before audio transcode before video transcode. A failed selection
-/// is explicit, including when the client cannot consume the available targets.
+/// Select remux before audio transcode before video transcode. Descriptors do
+/// not carry bit depth, so session startup checks the probed tracks separately.
 pub fn plan_transform(
     source: &MediaStreamDescriptor,
     client: &ClientCapabilities,
@@ -97,7 +97,10 @@ pub fn plan_transform(
         ),
         (
             DELIVERY_MODE_VIDEO_TRANSCODE,
-            limits.allow_video_transcode && aac && matches_codec(&client.video_codecs, "h264"),
+            limits.allow_video_transcode
+                && (client.max_bit_depth == 0 || client.max_bit_depth >= 8)
+                && aac
+                && matches_codec(&client.video_codecs, "h264"),
             "h264",
             "aac",
         ),
@@ -160,7 +163,8 @@ fn choose_container(
     if mode == DELIVERY_MODE_VIDEO_TRANSCODE && supports("hls") {
         return Some(OutputFormat::Hls);
     }
-    if supports("mkv") || supports("matroska") {
+    let matroska = supports("mkv") || supports("matroska");
+    if matroska && !html5_web(client) {
         return Some(OutputFormat::Matroska);
     }
     if supports("webm")
@@ -175,10 +179,37 @@ fn choose_container(
     {
         return Some(OutputFormat::Mp4);
     }
+    // The browser's Matroska demuxer supports a subset of its codec list.
+    // Use it only when no compatible WebM or MP4 target is available.
+    if matroska && matches!(v.as_str(), "vp9" | "av1") && a == "opus" {
+        return Some(OutputFormat::Matroska);
+    }
     if supports("hls") && v == "h264" && a == "aac" {
         return Some(OutputFormat::Hls);
     }
     None
+}
+
+fn html5_web(client: &ClientCapabilities) -> bool {
+    client.platform.trim().eq_ignore_ascii_case("web")
+        && client
+            .player_engine
+            .trim()
+            .eq_ignore_ascii_case("html5-video")
+}
+
+/// Check actual video before copying it and before publishing a session.
+/// A single client-wide ceiling cannot express the HTML5 player's AVC limit.
+pub(crate) fn accepts_depth(client: &ClientCapabilities, codec: &str, depth: Option<u32>) -> bool {
+    let limit = if html5_web(client) && normalize_codec_name(codec) == "h264" {
+        match client.max_bit_depth {
+            0 => 8,
+            other => other.min(8),
+        }
+    } else {
+        client.max_bit_depth
+    };
+    limit == 0 || depth.is_some_and(|bits| bits <= limit)
 }
 
 fn normalized_hdr_profile(raw: suyori_contracts::buffa::EnumValue<HdrProfile>) -> HdrProfile {
@@ -230,5 +261,80 @@ pub(crate) fn normalize_codec_name(raw: &str) -> String {
         "ac-3" | "ac3" => "ac3".to_owned(),
         "e-ac-3" | "ec-3" | "eac3" => "eac3".to_owned(),
         other => other.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn web() -> ClientCapabilities {
+        ClientCapabilities {
+            platform: " Web ".into(),
+            player_engine: " HTML5-Video ".into(),
+            direct_containers: vec!["mkv".into(), "mp4".into(), "webm".into()],
+            video_codecs: vec!["avc1".into(), "hvc1".into(), "vp9".into(), "av01".into()],
+            audio_codecs: vec!["aac".into(), "opus".into()],
+            subtitle_formats: vec!["ass".into()],
+            max_bit_depth: 10,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn web_remux_prefers_playable_targets_and_limits_matroska_fallback() {
+        let mut client = web();
+        let mode = DELIVERY_MODE_LOSSLESS_REMUX;
+        for codec in ["vp9", "av01"] {
+            assert_eq!(
+                choose_container(&client, codec, "opus", mode),
+                Some(OutputFormat::Webm)
+            );
+        }
+        for codec in ["avc", "hvc1"] {
+            assert_eq!(
+                choose_container(&client, codec, "aac", mode),
+                Some(OutputFormat::Mp4)
+            );
+        }
+        client.direct_containers = vec!["matroska".into()];
+        for codec in ["vp9", "av1"] {
+            assert_eq!(
+                choose_container(&client, codec, "opus", mode),
+                Some(OutputFormat::Matroska)
+            );
+            assert_eq!(choose_container(&client, codec, "aac", mode), None);
+        }
+        for codec in ["avc1", "hevc", "vp8"] {
+            assert_eq!(choose_container(&client, codec, "opus", mode), None);
+        }
+        client.player_engine = "libmpv".into();
+        client.direct_containers.push("mp4".into());
+        assert_eq!(
+            choose_container(&client, "hevc", "aac", mode),
+            Some(OutputFormat::Matroska)
+        );
+    }
+
+    #[test]
+    fn depth_limits_apply_only_to_the_selected_codec_and_player() {
+        let mut client = web();
+        for codec in ["avc", "avc1", "h264", "x264"] {
+            assert!(!accepts_depth(&client, codec, Some(10)));
+            assert!(accepts_depth(&client, codec, Some(8)));
+        }
+        for codec in ["hevc", "vp9", "av1"] {
+            assert!(accepts_depth(&client, codec, Some(10)));
+            assert!(!accepts_depth(&client, codec, Some(12)));
+            assert!(!accepts_depth(&client, codec, None));
+        }
+        client.max_bit_depth = 0;
+        assert!(accepts_depth(&client, "hevc", None));
+        assert!(!accepts_depth(&client, "h264", Some(10)));
+        client.player_engine = "libmpv".into();
+        assert!(accepts_depth(&client, "h264", Some(10)));
+        client.max_bit_depth = 8;
+        assert!(!accepts_depth(&client, "hevc", Some(10)));
+        assert!(!accepts_depth(&client, "h264", None));
     }
 }
