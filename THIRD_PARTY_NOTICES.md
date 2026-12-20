@@ -7,13 +7,14 @@
 Key direct Rust dependencies (audited via `deny.toml` and `cargo-deny` in CI):
 - `suyori-contracts`, `suyori-plugin-sdk` (`MIT OR Apache-2.0`) — Suyori ConnectRPC v1 contracts and plugin runtime SDK
 - `tokio`, `tracing`, `tracing-subscriber` (`MIT`) — Async runtime, process management, and structured logging
+- `futures-util` (`MIT OR Apache-2.0`) — Streaming bounded HTTP reads to FFprobe
 - `thiserror`, `url`, `uuid`, `serde`, `serde_json`, `tempfile` (`MIT OR Apache-2.0`) — Typed errors, URL validation, and UUIDv7 session identifiers
 - `reqwest`, `tower-http`, `tower-service` — Rustls-backed upstream requests, CORS and range delivery (MIT or Apache-2.0, see package licenses)
 - `rand`, `sha2`, `hmac`, `hex` (`MIT OR Apache-2.0`) — session keys and signed media paths
 
 ## External FFmpeg Binary Build-Flag Audit Requirement
 
-`suyori-worker-ffmpeg` does not statically or dynamically link FFmpeg libraries (`libavcodec`, `libavformat`, `libavutil`); it spawns an external `ffmpeg` executable configured by `FFMPEG_BIN`.
+`suyori-worker-ffmpeg` invokes the external `ffmpeg` and `ffprobe` executables configured by `FFMPEG_BIN` and `FFPROBE_BIN`. It does not link FFmpeg libraries (`libavcodec`, `libavformat`, `libavutil`) statically or dynamically.
 
 Because FFmpeg's effective license depends on the compile-time flags used to build the distributed binary (per Suyori licensing policy / ADR-0010):
 - An LGPL FFmpeg build (`LGPL-2.1-or-later` or `LGPL-3.0-or-later`) excludes `--enable-gpl` and `--enable-nonfree`.

@@ -10,11 +10,15 @@ use tokio::{io::AsyncReadExt, process::Command};
 
 use crate::{WorkerFfmpegConfig, command::input_args};
 
+mod metadata;
+
 const MAX_METADATA_BYTES: u64 = 1 << 20;
 const FIELDS: &str = concat!(
     "stream=index,codec_type,codec_name,width,height,color_transfer,channels,extradata_size",
-    ":stream_disposition=attached_pic,forced,hearing_impaired",
-    ":stream_tags=language,title,mimetype:format=duration",
+    ",pix_fmt,bits_per_raw_sample",
+    ":stream_disposition=attached_pic,forced,default,hearing_impaired",
+    ":stream_side_data=side_data_type,dv_profile,dv_bl_signal_compatibility_id",
+    ":stream_tags=language,title,mimetype:format=duration,format_name",
     ":chapter=start_time,end_time:chapter_tags=title",
 );
 
@@ -38,6 +42,9 @@ pub(crate) struct Stream {
     width: u32,
     height: u32,
     color_transfer: String,
+    pix_fmt: String,
+    bits_per_raw_sample: String,
+    side_data_list: Vec<SideData>,
     pub channels: u32,
     pub disposition: Disposition,
     pub tags: Tags,
@@ -48,8 +55,17 @@ pub(crate) struct Stream {
 #[serde(default)]
 pub(crate) struct Disposition {
     attached_pic: u32,
+    default: u32,
     pub forced: u32,
     pub hearing_impaired: u32,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct SideData {
+    side_data_type: String,
+    dv_profile: Option<u32>,
+    dv_bl_signal_compatibility_id: Option<u32>,
 }
 
 #[derive(Default, Deserialize)]
@@ -72,6 +88,7 @@ struct Chapter {
 #[serde(default)]
 struct Format {
     duration: String,
+    format_name: String,
 }
 
 #[derive(Deserialize)]
@@ -81,6 +98,27 @@ struct Packet {
 }
 
 impl Probe {
+    pub(crate) async fn inspect(cfg: &WorkerFfmpegConfig, port: u16) -> Result<Self, ConnectError> {
+        let mut command = Command::new(&cfg.ffprobe_bin);
+        command
+            .args([
+                "-v",
+                "quiet",
+                "-print_format",
+                "json",
+                "-show_format",
+                "-show_streams",
+                "-show_entries",
+                FIELDS,
+                "-probesize",
+                "524288",
+                "-analyzeduration",
+                "500000",
+            ])
+            .args(input_args(port));
+        Self::run(command).await
+    }
+
     pub async fn source(cfg: &WorkerFfmpegConfig, port: u16) -> Result<Self, ConnectError> {
         let mut command = Command::new(&cfg.ffprobe_bin);
         command
@@ -180,7 +218,7 @@ impl Probe {
         chapters
     }
 
-    fn video(&self) -> Result<&Stream, ConnectError> {
+    pub(crate) fn video(&self) -> Result<&Stream, ConnectError> {
         self.streams
             .iter()
             .find(|s| {

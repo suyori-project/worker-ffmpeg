@@ -18,6 +18,8 @@ use tokio::{net::TcpListener, task::JoinHandle};
 
 use crate::WorkerFfmpegConfig;
 
+mod range;
+
 pub(crate) struct Upstream {
     url: Url,
     headers: HeaderMap,
@@ -70,17 +72,36 @@ impl Upstream {
         Ok(Self { url, headers })
     }
 
-    pub(crate) async fn relay(self) -> Result<Relay, ConnectError> {
+    fn client() -> Result<Client, ConnectError> {
         let transport = suyori_plugin_sdk::default_tls_client_config()
             .map_err(|_| ConnectError::internal("TLS configuration failed"))?;
-        let client = Client::builder()
+        Client::builder()
             .use_preconfigured_tls((*transport).clone())
             .no_proxy()
             .redirect(Policy::none())
             .connect_timeout(Duration::from_secs(5))
             .read_timeout(Duration::from_secs(20))
             .build()
-            .map_err(|_| ConnectError::internal("cannot create upstream client"))?;
+            .map_err(|_| ConnectError::internal("cannot create upstream client"))
+    }
+
+    fn request(&self, client: &Client, method: Method) -> reqwest::RequestBuilder {
+        client
+            .request(method, self.url.clone())
+            .headers(self.headers.clone())
+            .header(ACCEPT_ENCODING, "identity")
+    }
+
+    pub(crate) async fn relay(self) -> Result<Relay, ConnectError> {
+        let router = Router::new()
+            .route("/input", get(proxy))
+            .with_state(Arc::new((Self::client()?, self)));
+        Relay::bind(router).await
+    }
+}
+
+impl Relay {
+    async fn bind(router: Router) -> Result<Self, ConnectError> {
         let listener = TcpListener::bind(("127.0.0.1", 0))
             .await
             .map_err(|_| ConnectError::unavailable("cannot bind input relay"))?;
@@ -88,9 +109,6 @@ impl Upstream {
             .local_addr()
             .map_err(|_| ConnectError::unavailable("input relay unavailable"))?
             .port();
-        let router = Router::new()
-            .route("/input", get(proxy))
-            .with_state(Arc::new((client, self)));
         let task = tokio::spawn(async move {
             let _ = suyori_plugin_sdk::axum::serve(listener, router).await;
         });
@@ -114,10 +132,7 @@ async fn proxy(
     request: HeaderMap,
 ) -> Result<Response, StatusCode> {
     let (client, source) = state.as_ref();
-    let mut upstream = client
-        .request(method, source.url.clone())
-        .headers(source.headers.clone())
-        .header(ACCEPT_ENCODING, "identity");
+    let mut upstream = source.request(client, method);
     if let Some(range) = request.get(RANGE) {
         upstream = upstream.header(RANGE, range);
     }

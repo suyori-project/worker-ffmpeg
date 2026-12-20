@@ -16,7 +16,7 @@ Use ephemeral, size-limited storage for the scratch directory. A normal stop, sh
 | `SUYORI_LISTEN_ADDR` | `0.0.0.0:8081` | Internal ConnectRPC and HTTP listener |
 | `SUYORI_WORKER_PUBLIC_BASE_URL` | `http://127.0.0.1:8081` | External address, optionally including a proxy prefix |
 | `SUYORI_WORKER_WORK_DIR` | `$TMPDIR/suyori-worker-ffmpeg` | Absolute scratch path |
-| `SUYORI_WORKER_MAX_SESSIONS` | `4` | Concurrent starts and ready sessions combined |
+| `SUYORI_WORKER_MAX_SESSIONS` | `4` | Combined transform and preview session limit, plus an independent probe limit of the same size |
 | `SUYORI_WORKER_SESSION_TTL_SECS` | `14400` | Lifetime after startup |
 | `SUYORI_WORKER_STARTUP_TIMEOUT_SECS` | `120` | Time limit to prepare playable output |
 | `SUYORI_WORKER_MAX_OUTPUT_BYTES` | `8589934592` | Monitored per-session output budget |
@@ -32,19 +32,31 @@ The worker probes actual source tracks and checks the output for video packets. 
 
 HDR re-encoding is refused when metadata preservation is required. Clients should advertise the codecs their installed decoder actually supports.
 
+## Inspecting a source and previewing direct playback
+
+Use `GetTransformCapabilities` to check `supports_probe_media` and `supports_generate_trickplay`. Both calls take an authorized `source_stream` with the required request headers and any known expiry.
+
+`ProbeMedia` returns the detected container, primary video, audio and subtitle tracks in source order, and counts of attachments and fonts. Track indices refer to the original container. Missing HDR information stays unset. The worker creates no session and returns no source URL or headers.
+
+Inspection requires an origin that honors HTTP byte ranges with fixed-length, unencoded 206 responses. Each call has at most eight seconds and 32 requests. All seeks combined may read up to 8 MiB or 93.75% of the file, whichever is smaller. A shorter startup timeout or source lifetime takes precedence.
+
+`GenerateTrickplay` produces a ready WebVTT index and JPEG sheet without changing direct playback. The default tile size is 160 × 90 pixels at five-second intervals. Set `tile_width` (1–640), `tile_height` (1–360), and `interval_seconds` (1–604800) as needed. Read the effective interval from `trickplay` because the worker may increase it to limit the image size. The video must have a known duration of at most seven days. Rendering must finish within 120 seconds, the startup timeout and the remaining source lifetime.
+
+Bind the returned `transform_session_id` to the authenticated playback session. Call `StopTransformSession` on the same worker when playback ends or switches sources. Repeated stops are safe. The signed URLs expire by `expires_at`, which never exceeds a known source expiry.
+
 ## Subtitles, chapters and previews
 
 Set `client.subtitle_formats` to the supported values (`ass`, `ssa`, `webvtt` or `vtt`). The session response includes matching tracks in `embedded_subtitles`. Fetch each track's `url` and load its `font_urls` in the subtitle renderer. A policy requiring ASS preservation rejects non-Matroska output if the player cannot use styled subtitles. A transform with requested sidecars waits for the complete cues before publishing the session, including when the target is HLS.
 
 The worker extracts up to 16 subtitle tracks (4 MiB each) and 32 attached TrueType or OpenType fonts (8 MiB each, 32 MiB combined) into the private session directory. Exceeding these limits fails the start. Matroska output can also retain the original embedded tracks.
 
-The `chapters` list uses seconds from the requested start position. For inputs with a known duration of at most seven days, `trickplay` describes a JPEG sheet and a WebVTT index. Request either URL to start rendering. Simultaneous requests share one job. Each cue references a tile relative to the index URL. A request still waiting after 20 seconds receives HTTP 503 with `Retry-After`. The rendering budget is 120 seconds.
+For `StartTransformSession`, the `chapters` list uses seconds from the requested start position. For inputs with a known duration of at most seven days, `trickplay` describes a JPEG sheet and a WebVTT index. Request either URL to start rendering. Simultaneous requests share one job. Each cue references a tile relative to the index URL. A request still waiting after 20 seconds receives HTTP 503 with `Retry-After`. The rendering budget is 120 seconds.
 
 These assets use the same signed path and lifetime as the video. Stopping the transform cancels pending work, revokes all URLs and deletes the session files.
 
 ## Verification
 
-Run the Rust checks in the project toolchain. The container test also requires Docker, Python 3, FFmpeg with x264 and libass, and Fontconfig with DejaVu Sans and an OpenType font (for example, Debian’s `fonts-freefont-otf`). Set `CONTAINER_ENGINE=podman` for Podman.
+Run the Rust checks in the project toolchain. The container test also requires Docker, Python 3, FFmpeg with 10-bit x264, libvpx and libass, and Fontconfig with DejaVu Sans and an OpenType font (for example, Debian’s `fonts-freefont-otf`). Set `CONTAINER_ENGINE=podman` for Podman.
 
 ```bash
 cargo fmt --all -- --check
@@ -55,4 +67,4 @@ docker build -t suyori-worker:test .
 python3 tests/container.py
 ```
 
-The container test uses a separate HTTP origin, exercises the SDK over ConnectRPC and decodes generated media after seeking. It compares libass-rendered pixels, extracted font bytes, chapter offsets and decoded preview tiles. It also verifies URL revocation, capacity, expiry, restart and cleanup. Hardware encoders need separate testing on a host with the corresponding device.
+The container test uses a separate HTTP origin, exercises the SDK over ConnectRPC and decodes generated media after seeking. It checks bounded range reads, multitrack metadata, HDR, libass-rendered pixels, extracted fonts, chapter offsets and decoded preview tiles. It also verifies URL revocation, capacity, timeouts, expiry, restart and cleanup. Hardware encoders need separate testing on a host with the corresponding device.

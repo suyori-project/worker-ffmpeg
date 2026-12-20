@@ -27,6 +27,16 @@ pub(crate) fn build_manifest() -> Result<PluginManifest, WorkerFfmpegError> {
     .map_err(|e| WorkerFfmpegError::Config(e.to_string()))
 }
 
+pub(crate) async fn tools_available(cfg: &WorkerFfmpegConfig) -> bool {
+    let mut ffmpeg = Command::new(&cfg.ffmpeg_bin);
+    let mut ffprobe = Command::new(&cfg.ffprobe_bin);
+    let (encoder, probe) = tokio::join!(
+        success(ffmpeg.arg("-version")),
+        success(ffprobe.arg("-version"))
+    );
+    encoder && probe
+}
+
 impl PluginLifecycle for WorkerFfmpegPlugin {
     fn manifest(&self) -> &PluginManifest {
         &self.inner.manifest
@@ -36,9 +46,7 @@ impl PluginLifecycle for WorkerFfmpegPlugin {
         let cfg = &self.inner.config;
         let active = self.active_session_count();
         let max = cfg.max_concurrent_sessions;
-        let report = if !success(Command::new(&cfg.ffmpeg_bin).arg("-version")).await
-            || !success(Command::new(&cfg.ffprobe_bin).arg("-version")).await
-        {
+        let report = if !tools_available(cfg).await {
             HealthReport::unhealthy("ffmpeg or ffprobe unavailable")
         } else if tokio::fs::create_dir_all(&cfg.work_dir).await.is_err()
             || tempfile::tempfile_in(&cfg.work_dir).is_err()

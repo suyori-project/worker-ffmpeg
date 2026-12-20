@@ -18,7 +18,7 @@ use tokio::time::{sleep, timeout};
 use uuid::Uuid;
 
 use crate::{
-    FfmpegInvocation, Inner, OutputFormat, WorkerFfmpegPlugin,
+    FfmpegInvocation, Inner, OutputFormat, WorkerFfmpegConfig, WorkerFfmpegPlugin,
     assets::{Extraction, Files},
     command::{available_encoders, session_args},
     plan::is_hdr_profile,
@@ -33,7 +33,7 @@ pub(crate) struct Session {
     pub dir: TempDir,
     pub expires: Instant,
     _permit: OwnedSemaphorePermit,
-    format: OutputFormat,
+    format: Option<OutputFormat>,
     tasks: Vec<JoinHandle<()>>,
     files: Files,
     pub preview: Option<Preview>,
@@ -48,16 +48,37 @@ impl Drop for Session {
 }
 
 impl Session {
+    pub(crate) fn preview_only(
+        dir: TempDir,
+        permit: OwnedSemaphorePermit,
+        expires: Instant,
+        files: Files,
+    ) -> Self {
+        Self {
+            dir,
+            expires,
+            _permit: permit,
+            format: None,
+            tasks: vec![],
+            files,
+            preview: None,
+        }
+    }
+
     pub fn content_type(&self, name: &str) -> Option<&'static str> {
-        if name == self.format.filename() {
-            return Some(match self.format {
+        if let Some(mime) = self.files.get(name) {
+            return Some(*mime);
+        }
+        let format = self.format?;
+        if name == format.filename() {
+            return Some(match format {
                 OutputFormat::Mp4 => "video/mp4",
                 OutputFormat::Webm => "video/webm",
                 OutputFormat::Matroska => "video/x-matroska",
                 OutputFormat::Hls => "application/vnd.apple.mpegurl",
             });
         }
-        if self.format == OutputFormat::Hls
+        if format == OutputFormat::Hls
             && name
                 .strip_prefix("seg_")
                 .and_then(|s| s.strip_suffix(".ts"))
@@ -67,11 +88,31 @@ impl Session {
         {
             return Some("video/mp2t");
         }
-        self.files.get(name).copied()
+        None
     }
 }
 
 impl WorkerFfmpegPlugin {
+    pub(crate) fn reserve_session(&self) -> Result<OwnedSemaphorePermit, ConnectError> {
+        self.inner
+            .slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| ConnectError::resource_exhausted("transform capacity reached"))
+    }
+
+    pub(crate) async fn publish(&self, id: String, session: Session) -> Result<(), ConnectError> {
+        let mut sessions = self.inner.sessions.lock().await;
+        if self.inner.slots.is_closed() || session.expires <= Instant::now() {
+            return Err(ConnectError::unavailable("session no longer available"));
+        }
+        sessions.insert(id, session);
+        self.inner.reaper.get_or_init(|| {
+            tokio::spawn(reap(Arc::downgrade(&self.inner)));
+        });
+        Ok(())
+    }
+
     pub(crate) async fn start(
         &self,
         req: StartTransformSessionRequest,
@@ -85,12 +126,7 @@ impl WorkerFfmpegPlugin {
             .as_option()
             .ok_or_else(|| ConnectError::invalid_argument("source_stream required"))?;
         let upstream = Upstream::validate(source, cfg)?;
-        let permit = self
-            .inner
-            .slots
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| ConnectError::resource_exhausted("transform capacity reached"))?;
+        let permit = self.reserve_session()?;
         timeout(
             Duration::from_secs(cfg.startup_timeout_secs),
             self.prepare(req, upstream, permit),
@@ -140,13 +176,7 @@ impl WorkerFfmpegPlugin {
             .ok_or_else(|| ConnectError::failed_precondition(plan.reason))?;
         let extraction = Extraction::plan(&input, &client, format, limits.preserve_ass_subtitles)?;
 
-        tokio::fs::create_dir_all(&cfg.work_dir)
-            .await
-            .map_err(|_| ConnectError::internal("cannot create scratch root"))?;
-        let dir = tempfile::Builder::new()
-            .prefix("transform-")
-            .tempdir_in(&cfg.work_dir)
-            .map_err(|_| ConnectError::internal("cannot allocate session directory"))?;
+        let dir = scratch(cfg).await?;
         let spec = FfmpegInvocation {
             input_port: relay.port,
             mode: plan.planned_mode,
@@ -235,13 +265,13 @@ impl WorkerFfmpegPlugin {
             dir,
             expires: Instant::now() + lifetime,
             _permit: permit,
-            format,
+            format: Some(format),
             tasks: vec![],
             files,
             preview: None,
         };
         let trickplay = input.duration(req.start_position_seconds).map(|duration| {
-            let video = Video {
+            let video = Video::Transformed {
                 path: session.dir.path().join(format.filename()),
                 live: running.then(|| Arc::downgrade(&process.relay)),
                 offset: req.start_position_seconds,
@@ -252,16 +282,12 @@ impl WorkerFfmpegPlugin {
             session.tasks.push(task);
             sheet
         });
-        let mut sessions = self.inner.sessions.lock().await;
         if running {
             session.tasks.push(tokio::spawn(
                 process.monitor(Arc::downgrade(&self.inner), id.clone()),
             ));
         }
-        sessions.insert(id.clone(), session);
-        self.inner.reaper.get_or_init(|| {
-            tokio::spawn(reap(Arc::downgrade(&self.inner)));
-        });
+        self.publish(id.clone(), session).await?;
         Ok(StartTransformSessionResponse {
             transform_session_id: id,
             active_mode: plan.planned_mode.into(),
@@ -273,6 +299,16 @@ impl WorkerFfmpegPlugin {
             ..Default::default()
         })
     }
+}
+
+pub(crate) async fn scratch(cfg: &WorkerFfmpegConfig) -> Result<TempDir, ConnectError> {
+    tokio::fs::create_dir_all(&cfg.work_dir)
+        .await
+        .map_err(|_| ConnectError::internal("cannot create scratch root"))?;
+    tempfile::Builder::new()
+        .prefix("transform-")
+        .tempdir_in(&cfg.work_dir)
+        .map_err(|_| ConnectError::internal("cannot allocate session directory"))
 }
 
 async fn reap(owner: Weak<Inner>) {

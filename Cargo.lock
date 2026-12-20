@@ -1387,7 +1387,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 [[package]]
 name = "suyori-contracts"
 version = "0.1.0"
-source = "git+https://github.com/suyori-project/sdk-rust?rev=df54ad80fbcccd8d5822c88670abd6800d824b43#df54ad80fbcccd8d5822c88670abd6800d824b43"
+source = "git+https://github.com/suyori-project/sdk-rust?rev=f2deb85345679ed53352d5b0cf6e57e44abe9209#f2deb85345679ed53352d5b0cf6e57e44abe9209"
 dependencies = [
  "buffa",
  "buffa-types",
@@ -1399,7 +1399,7 @@ dependencies = [
 [[package]]
 name = "suyori-plugin-sdk"
 version = "0.1.0"
-source = "git+https://github.com/suyori-project/sdk-rust?rev=df54ad80fbcccd8d5822c88670abd6800d824b43#df54ad80fbcccd8d5822c88670abd6800d824b43"
+source = "git+https://github.com/suyori-project/sdk-rust?rev=f2deb85345679ed53352d5b0cf6e57e44abe9209#f2deb85345679ed53352d5b0cf6e57e44abe9209"
 dependencies = [
  "axum",
  "buffa",
@@ -1420,6 +1420,7 @@ dependencies = [
 name = "suyori-worker-ffmpeg"
 version = "0.1.0"
 dependencies = [
+ "futures-util",
  "hex",
  "hmac",
  "http",

@@ -1,5 +1,5 @@
-//! Session-scoped sprite rendering. The first asset request wakes a single
-//! bounded job. Other requests wait for the same completed render.
+//! Direct-play previews are rendered before publication. Transform previews
+//! share one render job started by the first asset request.
 use std::{
     path::{Path, PathBuf},
     process::Stdio,
@@ -7,7 +7,10 @@ use std::{
     time::Duration,
 };
 
-use suyori_contracts::suyori::plugin::v1::TrickplaySheet;
+use suyori_contracts::{
+    connectrpc::ConnectError,
+    suyori::plugin::v1::{GenerateTrickplayRequest, TrickplaySheet},
+};
 use tokio::{
     fs,
     process::Command,
@@ -16,7 +19,9 @@ use tokio::{
     time::timeout,
 };
 
-use crate::{WorkerFfmpegConfig, command::input_args, process::enforce_budget, source::Relay};
+use crate::{
+    WorkerFfmpegConfig, assets::Files, command::input_args, process::enforce_budget, source::Relay,
+};
 
 const MAX_TILES: u32 = 240;
 const WIDTH: u32 = 160;
@@ -25,12 +30,70 @@ const MAX_JPEG_BYTES: u64 = 8 << 20;
 const INDEX: &str = "trickplay.vtt";
 const SPRITE: &str = "preview.jpg";
 
-pub(crate) struct Video {
-    pub path: PathBuf,
+pub(crate) enum Video {
+    Direct(u16),
     // While HLS is still being encoded the local playlist covers only the
     // first segments. Do not keep a relay or its credentials alive while idle.
-    pub live: Option<Weak<Relay>>,
-    pub offset: f64,
+    Transformed {
+        path: PathBuf,
+        live: Option<Weak<Relay>>,
+        offset: f64,
+    },
+}
+
+pub(crate) struct Settings {
+    interval: u32,
+    width: u32,
+    height: u32,
+}
+
+impl Settings {
+    const DEFAULT: Self = Self {
+        interval: 5,
+        width: WIDTH,
+        height: HEIGHT,
+    };
+
+    pub(crate) fn requested(request: &GenerateTrickplayRequest) -> Result<Self, ConnectError> {
+        let settings = Self {
+            interval: request.interval_seconds.unwrap_or(Self::DEFAULT.interval),
+            width: request.tile_width.unwrap_or(WIDTH),
+            height: request.tile_height.unwrap_or(HEIGHT),
+        };
+        if !(1..=604800).contains(&settings.interval)
+            || !(1..=640).contains(&settings.width)
+            || !(1..=360).contains(&settings.height)
+        {
+            return Err(ConnectError::invalid_argument(
+                "invalid preview interval or tile dimensions",
+            ));
+        }
+        Ok(settings)
+    }
+
+    pub(crate) async fn generate(
+        self,
+        cfg: &WorkerFfmpegConfig,
+        duration: f64,
+        port: u16,
+        dir: &Path,
+        base: &str,
+    ) -> Result<(TrickplaySheet, Files), ConnectError> {
+        let layout = Layout::new(duration, self);
+        layout
+            .render(
+                &cfg.ffmpeg_bin,
+                dir,
+                Video::Direct(port),
+                cfg.max_output_bytes,
+            )
+            .await?;
+        let files = Files::from([
+            (SPRITE.to_owned(), "image/jpeg"),
+            (INDEX.to_owned(), "text/vtt; charset=utf-8"),
+        ]);
+        Ok((layout.sheet(base), files))
+    }
 }
 
 #[derive(Clone)]
@@ -47,17 +110,8 @@ impl Preview {
         dir: &Path,
         video: Video,
     ) -> (Self, TrickplaySheet, JoinHandle<()>) {
-        let layout = Layout::new(duration);
-        let sheet = TrickplaySheet {
-            interval_seconds: layout.interval,
-            tile_width: WIDTH,
-            tile_height: HEIGHT,
-            columns: layout.columns,
-            rows: layout.rows,
-            sprite_urls: vec![format!("{base}/{SPRITE}")],
-            vtt_url: Some(format!("{base}/{INDEX}")),
-            ..Default::default()
-        };
+        let layout = Layout::new(duration, Settings::DEFAULT);
+        let sheet = layout.sheet(base);
         let (done, completed) = watch::channel(false);
         let preview = Self {
             requested: Arc::new(Notify::new()),
@@ -104,6 +158,8 @@ impl Preview {
 
 struct Layout {
     interval: u32,
+    width: u32,
+    height: u32,
     columns: u32,
     rows: u32,
     count: u32,
@@ -111,17 +167,36 @@ struct Layout {
 }
 
 impl Layout {
-    fn new(duration: f64) -> Self {
+    fn new(duration: f64, settings: Settings) -> Self {
         let duration_ms = ((duration * 1000.0).round() as u64).max(1);
-        let interval = (duration_ms.div_ceil(1000 * MAX_TILES as u64) as u32).max(5);
+        // Bound raw pixels as well as tile count and compressed output bytes.
+        let row_limit = (16 << 20) / (16 * settings.width * settings.height);
+        let tile_limit = MAX_TILES.min(row_limit * 16);
+        let interval =
+            (duration_ms.div_ceil(1000 * tile_limit as u64) as u32).max(settings.interval);
         let count = duration_ms.div_ceil(1000 * interval as u64) as u32;
         let columns = count.min(16);
         Self {
             interval,
+            width: settings.width,
+            height: settings.height,
             columns,
             rows: count.div_ceil(columns),
             count,
             duration_ms,
+        }
+    }
+
+    fn sheet(&self, base: &str) -> TrickplaySheet {
+        TrickplaySheet {
+            interval_seconds: self.interval,
+            tile_width: self.width,
+            tile_height: self.height,
+            columns: self.columns,
+            rows: self.rows,
+            sprite_urls: vec![format!("{base}/{SPRITE}")],
+            vtt_url: Some(format!("{base}/{INDEX}")),
+            ..Default::default()
         }
     }
 
@@ -131,18 +206,26 @@ impl Layout {
         for i in 0..self.count {
             let begin = u64::from(i) * step;
             let end = (begin + step).min(self.duration_ms);
-            let x = i % self.columns * WIDTH;
-            let y = i / self.columns * HEIGHT;
+            let x = i % self.columns * self.width;
+            let y = i / self.columns * self.height;
             result.push_str(&format!(
-                "{} --> {}\n{SPRITE}#xywh={x},{y},{WIDTH},{HEIGHT}\n\n",
+                "{} --> {}\n{SPRITE}#xywh={x},{y},{},{}\n\n",
                 timestamp(begin),
-                timestamp(end)
+                timestamp(end),
+                self.width,
+                self.height
             ));
         }
         result
     }
 
-    async fn render(&self, ffmpeg: &str, dir: &Path, video: Video, budget: u64) -> Result<(), ()> {
+    async fn render(
+        &self,
+        ffmpeg: &str,
+        dir: &Path,
+        video: Video,
+        budget: u64,
+    ) -> Result<(), ConnectError> {
         let mut command = Command::new(ffmpeg);
         command.args([
             "-hide_banner",
@@ -157,20 +240,30 @@ impl Layout {
             "-skip_frame",
             "nokey",
         ]);
-        let relay = video.live.as_ref().and_then(Weak::upgrade);
-        if let Some(active) = &relay {
-            if video.offset > 0.0 {
-                command.args(["-ss", &format!("{:.3}", video.offset)]);
+        let _relay = match video {
+            Video::Direct(port) => {
+                command.args(input_args(port));
+                None
             }
-            command.args(input_args(active.port));
-        } else {
-            command
-                .args(["-protocol_whitelist", "file", "-i"])
-                .arg(&video.path);
-        }
+            Video::Transformed { path, live, offset } => {
+                let relay = live.as_ref().and_then(Weak::upgrade);
+                if let Some(active) = &relay {
+                    if offset > 0.0 {
+                        command.args(["-ss", &format!("{offset:.3}")]);
+                    }
+                    command.args(input_args(active.port));
+                } else {
+                    command
+                        .args(["-protocol_whitelist", "file", "-i"])
+                        .arg(path);
+                }
+                relay
+            }
+        };
         let path = dir.join(SPRITE);
+        let (width, height) = (self.width, self.height);
         let filters = format!(
-            "fps=1/{}:start_time=0:round=up:eof_action=pass,scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=decrease,pad={WIDTH}:{HEIGHT}:(ow-iw)/2:(oh-ih)/2,setsar=1,tpad=stop_mode=clone:stop={},tile={}x{}",
+            "fps=1/{}:start_time=0:round=up:eof_action=pass,scale={width}:{height}:force_original_aspect_ratio=decrease,format=yuvj444p,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,tpad=stop_mode=clone:stop={},tile={}x{}",
             self.interval,
             self.columns * self.rows,
             self.columns,
@@ -204,16 +297,23 @@ impl Layout {
             .kill_on_drop(true)
             .status()
             .await
-            .map_err(|_| ())?;
-        if !status.success()
-            || !(4..MAX_JPEG_BYTES).contains(&fs::metadata(&path).await.map_err(|_| ())?.len())
+            .map_err(|_| ConnectError::unavailable("cannot run preview encoder"))?;
+        if !status.success() {
+            return Err(ConnectError::unavailable("preview generation failed"));
+        }
+        let jpeg = fs::read(&path)
+            .await
+            .map_err(|_| ConnectError::data_loss("missing preview image"))?;
+        if jpeg.len() as u64 >= MAX_JPEG_BYTES
+            || !jpeg.starts_with(&[0xff, 0xd8])
+            || !jpeg.ends_with(&[0xff, 0xd9])
         {
-            return Err(());
+            return Err(ConnectError::data_loss("invalid preview image"));
         }
         fs::write(dir.join(INDEX), self.cues())
             .await
-            .map_err(|_| ())?;
-        enforce_budget(dir, budget).await.map_err(|_| ())
+            .map_err(|_| ConnectError::internal("cannot write preview index"))?;
+        enforce_budget(dir, budget).await
     }
 }
 
@@ -232,15 +332,21 @@ mod tests {
     use super::*;
     #[test]
     fn bounded_sheet_and_no_cues_past_duration() {
-        let layout = Layout::new(82.25);
+        let layout = Layout::new(82.25, Settings::DEFAULT);
         assert_eq!((layout.columns, layout.rows), (16, 2));
         assert!(
             layout
                 .cues()
                 .contains("00:01:20.000 --> 00:01:22.250\npreview.jpg#xywh=0,90,160,90")
         );
-        assert_eq!(Layout::new(10.0).cues().matches("-->").count(), 2);
-        assert!(Layout::new(604800.0).count <= MAX_TILES);
+        assert_eq!(
+            Layout::new(10.0, Settings::DEFAULT)
+                .cues()
+                .matches("-->")
+                .count(),
+            2
+        );
+        assert!(Layout::new(604800.0, Settings::DEFAULT).count <= MAX_TILES);
         assert_eq!(timestamp(3702345), "01:01:42.345");
     }
 }
