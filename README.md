@@ -26,6 +26,14 @@ Use ephemeral, size-limited storage for the scratch directory. A normal stop, sh
 
 The Linux image includes FFmpeg, Intel media drivers and Mesa VA-API drivers. Hardware encoding requires a compatible host device and device permissions. NVENC additionally requires the host NVIDIA runtime. The worker tests each configured encoder with a real frame before advertising it. Check `GET /healthz` for readiness. See [third-party notices](THIRD_PARTY_NOTICES.md) for licensing.
 
+## Monitoring
+
+Scrape `GET /metrics` on the trusted internal listener using Prometheus. Keep this unauthenticated route off the browser-facing origin. Each worker reports aggregate counts with fixed labels. Counters reset on restart.
+
+Compare `suyori_worker_slots_in_use` with `suyori_worker_slots` for each `pool`. The `playback` pool holds transform and preview sessions, including starts in progress. The `probe` pool handles standalone inspections. `suyori_worker_capacity_rejections_total` counts requests refused because that pool was full.
+
+`suyori_worker_operations_total` counts completed `probe`, `preview`, `start` and `stop` calls by `operation` and `outcome` (`success` or `failure`). Failures include capacity rejections. Repeated stops count as successful calls. The `lazy_preview` operation counts each on-demand render once, even when multiple clients fetch its assets.
+
 ## Playback behavior
 
 The worker probes actual source tracks and checks the output for video packets. It selects the first video and audio tracks. It serves completed fragmented MP4, Matroska or WebM files with HTTP range support. File startup includes time to produce the complete file, so set the core plugin timeout accordingly. Clients that support HLS can advertise `hls` for progressive H.264 video transcodes. A playable playlist and first segment must exist before the session is returned.
@@ -67,4 +75,4 @@ docker build -t suyori-worker:test .
 python3 tests/container.py
 ```
 
-The container test uses a separate HTTP origin, exercises the SDK over ConnectRPC and decodes generated media after seeking. It checks bounded range reads, multitrack metadata, HDR, libass-rendered pixels, extracted fonts, chapter offsets and decoded preview tiles. It also verifies URL revocation, capacity, timeouts, expiry, restart and cleanup. Hardware encoders need separate testing on a host with the corresponding device.
+The container test uses a separate HTTP origin, exercises the SDK over ConnectRPC and decodes generated media after seeking. It checks bounded range reads, multitrack metadata, HDR, libass-rendered pixels, extracted fonts, chapter offsets and decoded preview tiles. It also verifies URL revocation, capacity, timeouts, expiry, restart and cleanup. The test checks the metric series before and after restart and runs `promtool check metrics` when available. Hardware encoders need separate testing on a host with the corresponding device.

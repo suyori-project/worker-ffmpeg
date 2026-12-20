@@ -20,7 +20,8 @@ use tokio::{
 };
 
 use crate::{
-    WorkerFfmpegConfig, assets::Files, command::input_args, process::enforce_budget, source::Relay,
+    WorkerFfmpegConfig, assets::Files, command::input_args, metrics::Outcomes,
+    process::enforce_budget, source::Relay,
 };
 
 const MAX_TILES: u32 = 240;
@@ -109,6 +110,7 @@ impl Preview {
         base: &str,
         dir: &Path,
         video: Video,
+        outcomes: Arc<Outcomes>,
     ) -> (Self, TrickplaySheet, JoinHandle<()>) {
         let layout = Layout::new(duration, Settings::DEFAULT);
         let sheet = layout.sheet(base);
@@ -128,7 +130,9 @@ impl Preview {
                 layout.render(&ffmpeg, &dir, video, budget),
             )
             .await;
-            if matches!(result, Ok(Ok(()))) {
+            let success = matches!(result, Ok(Ok(())));
+            outcomes.observe(success);
+            if success {
                 let _ = done.send(true);
             } else {
                 let _ = fs::remove_file(dir.join(SPRITE)).await;

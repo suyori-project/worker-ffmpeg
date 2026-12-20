@@ -14,6 +14,7 @@ from urllib.parse import urljoin
 from urllib.request import Request, urlopen
 import uuid
 import inspection
+import metrics
 
 ENGINE = os.environ.get("CONTAINER_ENGINE", "docker")
 IMAGE = sys.argv[1] if len(sys.argv) > 1 else "suyori-worker:test"
@@ -332,6 +333,7 @@ def main():
     with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as out:
         media(Path(tmp))
         with stack.containers(Path(tmp)):
+            metrics.check(stack, fetch)
             inspection.check(stack, Path(tmp), Path(out), engine, fetch, SCRATCH)
             os.environ["WORKER_FIXTURE_ENDPOINT"] = stack.base
             run("cargo", "run", "--locked", "--example", "conformance")
@@ -353,12 +355,15 @@ def main():
             old = stack.start()
             engine("restart", stack.worker)
             stack.ready()
+            metrics.reset(stack, fetch)
+            print("PASS worker restart cleared all counters and released both pools")
             fetch(old["playlistOrStreamUrl"], status=404)
             stack.empty()
             stack.stop(stack.start())
             print("PASS bad input, rejected redirect, expiry, restart and recovery")
         with stack.containers(Path(tmp), output_budget=1024):
             inspection.scratch_failure(stack)
+            metrics.output_limit(stack, fetch)
 
 
 if __name__ == "__main__":

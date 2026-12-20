@@ -27,11 +27,10 @@ impl WorkerFfmpegPlugin {
     ) -> Result<ProbeMediaResponse, ConnectError> {
         let cfg = &self.inner.config;
         let (upstream, expiry) = self.authorize(req.source_stream.as_option())?;
-        let _slot = self
-            .inner
-            .probes
-            .try_acquire()
-            .map_err(|_| ConnectError::resource_exhausted("inspection capacity reached"))?;
+        let _slot = self.inner.probes.try_acquire().map_err(|error| {
+            self.inner.metrics.rejected_probe(error);
+            ConnectError::resource_exhausted("inspection capacity reached")
+        })?;
         let limit = lifetime(expiry, cfg.startup_timeout_secs.min(MAX_PROBE_SECONDS))?;
         timeout(limit, async {
             if !tools_available(cfg).await {
