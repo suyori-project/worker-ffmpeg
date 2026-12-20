@@ -27,6 +27,13 @@ def fixture(path, run):
         "-disposition:a:0", "default", "-disposition:a:1", "0",
         "-disposition:s:0", "forced+default", "-disposition:s:1", "hearing_impaired",
         str(path / "multi.mkv"))
+    # Keep the MP4 index after the media data to force a backward seek.
+    run("ffmpeg", "-nostdin", "-v", "error", "-i", str(path / "sample.mkv"),
+        "-c", "copy", str(path / "tail.mp4"))
+    # Cover a clip where embedded fonts account for most of the file.
+    run("ffmpeg", "-nostdin", "-v", "error", "-i", str(path / "multi.mkv"), "-t", "2",
+        "-map", "0:v", "-map", "0:a", "-map", "0:s", "-map", "0:t:0", "-c", "copy",
+        str(path / "short.mkv"))
     # A sparse tail makes the input larger than the probe budget.
     with (path / "large.mkv").open("wb") as dest:
         dest.write((path / "multi.mkv").read_bytes())
@@ -47,13 +54,16 @@ def ranges(stack, engine, name, size):
     rows = engine("exec", stack.origin, "cat", "/tmp/" + name + "-ranges").splitlines()
     assert 2 <= len(rows) <= 32
     total = 0
+    offsets = []
     for row in rows:
         match = re.fullmatch(r"206 bytes=(\d+)-(\d+) (\d+)", row)
         assert match
         start, end, sent = map(int, match.groups())
         assert 0 < end - start + 1 == sent <= 512 << 10
         total += sent
-    assert total <= (size * 7) // 8 and total <= 8 << 20
+        offsets.append(start)
+    assert total <= (size * 15) // 16 and total <= 8 << 20
+    return offsets
 
 
 def inspect(stack, path, engine):
@@ -77,6 +87,14 @@ def inspect(stack, path, engine):
     assert stack.rpc("ProbeMedia", request("large"))["audioTracks"] == details["audioTracks"]
     ranges(stack, engine, "probe", (path / "multi.mkv").stat().st_size)
     ranges(stack, engine, "large", (path / "large.mkv").stat().st_size)
+    short = stack.rpc("ProbeMedia", request("short.mkv"))
+    assert short["embeddedFontCount"] == 1 and short["audioTracks"] == details["audioTracks"]
+    ranges(stack, engine, "short", (path / "short.mkv").stat().st_size)
+    mp4 = stack.rpc("ProbeMedia", request("tail.mp4"))
+    assert mp4["container"] == "mp4" and mp4["audioTracks"][0]["codec"] == "aac"
+    offsets = ranges(stack, engine, "tail", (path / "tail.mp4").stat().st_size)
+    assert any(a > b for a, b in zip(offsets, offsets[1:]))
+    print("PASS tail-indexed MP4 backward seek and short MKV with a large attachment")
     hdr = stack.rpc("ProbeMedia", request("hdr.mkv"))
     assert hdr["bitDepth"] == 10 and hdr["hdrProfile"] == "HDR_PROFILE_HDR10"
     assert not hdr.get("audioTracks") and not hdr.get("subtitleTracks")

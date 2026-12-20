@@ -21,15 +21,16 @@ const MAX_REQUESTS: u32 = 32;
 const MAX_CHUNK: u64 = 512 << 10;
 
 // Socket read-ahead can otherwise drain a short clip before FFprobe exits.
-// Always leave at least one eighth unread, including on loopback origins.
+// A short MKV can carry large fonts before its first packet. Leave at least
+// one sixteenth unread, even when headers account for most of the input.
 fn byte_limit(size: u64) -> u64 {
-    MAX_BYTES.min(size - size.div_ceil(8))
+    MAX_BYTES.min(size - size.div_ceil(16))
 }
 
 struct Read {
     start: u64,
     end: u64,
-    reply: oneshot::Sender<Bytes>,
+    reply: oneshot::Sender<(Bytes, u64)>,
 }
 
 impl Upstream {
@@ -71,7 +72,7 @@ impl Upstream {
                         webm = body.starts_with(b"\x1a\x45\xdf\xa3")
                             && body[..body.len().min(128)].windows(7).any(|w| w == b"\x42\x82\x84webm");
                     }
-                    let _ = read.reply.send(body);
+                    let _ = read.reply.send((body, budget.bytes));
                 }
             }
         }
@@ -159,6 +160,14 @@ impl Budget {
     }
 }
 
+async fn window(tx: &mpsc::Sender<Read>, start: u64, end: u64) -> std::io::Result<(Bytes, u64)> {
+    let (reply, result) = oneshot::channel();
+    tx.send(Read { start, end, reply })
+        .await
+        .map_err(|_| std::io::ErrorKind::Interrupted)?;
+    Ok(result.await.map_err(|_| std::io::ErrorKind::Interrupted)?)
+}
+
 async fn read_range(
     State((tx, size)): State<(mpsc::Sender<Read>, u64)>,
     headers: HeaderMap,
@@ -179,25 +188,28 @@ async fn read_range(
     if end < start {
         return Err(invalid);
     }
-    let end = end.min(start.saturating_add(byte_limit(size) - 2));
+    // Account for earlier seeks before promising a response length. MP4
+    // commonly reads its index at the end, then seeks back to the first frame.
+    let (first, remaining) = window(&tx, start, end)
+        .await
+        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+    let end = end.min(start.saturating_add(first.len() as u64 - 1 + remaining));
     // FFprobe versions differ in whether they reconnect at a short response.
     // Present one continuous range, fetching each window only on demand.
-    let chunks = stream::try_unfold((tx, start), move |(tx, cursor)| async move {
-        if cursor > end {
-            return Ok::<_, std::io::Error>(None);
-        }
-        let (reply, result) = oneshot::channel();
-        tx.send(Read {
-            start: cursor,
-            end,
-            reply,
-        })
-        .await
-        .map_err(|_| std::io::ErrorKind::Interrupted)?;
-        let bytes = result.await.map_err(|_| std::io::ErrorKind::Interrupted)?;
-        let next = cursor + bytes.len() as u64;
-        Ok(Some((bytes, (tx, next))))
-    });
+    let chunks = stream::try_unfold(
+        (tx, start, Some(first)),
+        move |(tx, cursor, first)| async move {
+            if cursor > end {
+                return Ok::<_, std::io::Error>(None);
+            }
+            let bytes = match first {
+                Some(bytes) => bytes,
+                None => window(&tx, cursor, end).await?.0,
+            };
+            let next = cursor + bytes.len() as u64;
+            Ok(Some((bytes, (tx, next, None))))
+        },
+    );
     Response::builder()
         .status(StatusCode::PARTIAL_CONTENT)
         .header(ACCEPT_RANGES, "bytes")
@@ -220,7 +232,7 @@ mod tests {
                 bytes += end + 1;
             }
             assert_eq!(bytes, byte_limit(size));
-            assert!(bytes <= size - size.div_ceil(8));
+            assert!(bytes <= size - size.div_ceil(16));
         }
         let mut budget = Budget::new(1 << 20).unwrap();
         for _ in 1..MAX_REQUESTS {

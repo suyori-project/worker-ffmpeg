@@ -74,6 +74,8 @@ server {
     location = /bad-range { add_header Content-Range 'bytes 5-5/50'; return 206 x; }
     location = /slow { limit_rate 2048; alias /media/multi.mkv; }
     location = /large { alias /media/large.mkv; access_log /tmp/large-ranges ranges; }
+    location = /tail.mp4 { access_log /tmp/tail-ranges ranges; }
+    location = /short.mkv { access_log /tmp/short-ranges ranges; }
     location / { if ($http_x_fixture != worker) { return 403; } }
 }
 """)
