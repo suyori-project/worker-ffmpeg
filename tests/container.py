@@ -75,9 +75,17 @@ server {
     }
     location = /ignored { max_ranges 0; alias /media/multi.mkv; }
     location = /bad-range { add_header Content-Range 'bytes 5-5/50'; return 206 x; }
+    location = /changed-length {
+        if ($http_range = bytes=0-0) { add_header Content-Range 'bytes 0-0/100'; return 206 x; }
+        alias /media/clip-tail-2;
+    }
     location = /slow { limit_rate 2048; alias /media/multi.mkv; }
     location = /large { alias /media/large.mkv; access_log /tmp/large-ranges ranges; }
     location = /tail.mp4 { access_log /tmp/tail-ranges ranges; }
+    location /clip- {
+        if ($http_x_fixture != worker) { return 403; }
+        access_log /tmp/clip-ranges ranges;
+    }
     location = /short.mkv { access_log /tmp/short-ranges ranges; }
     location / { if ($http_x_fixture != worker) { return 403; } }
 }

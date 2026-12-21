@@ -7,6 +7,10 @@ import subprocess
 import time
 from urllib.parse import urljoin
 
+# Include a clip where a 16 KiB opening response would leave the index
+# inside FFprobe's forward read buffer.
+CLIP_DURATIONS = (0.9, 2, 4)
+
 
 def fixture(path, run):
     run("ffmpeg", "-nostdin", "-v", "error", "-filter_threads", "1",
@@ -30,6 +34,7 @@ def fixture(path, run):
     # Keep the MP4 index after the media data to force a backward seek.
     run("ffmpeg", "-nostdin", "-v", "error", "-i", str(path / "sample.mkv"),
         "-c", "copy", str(path / "tail.mp4"))
+    short_mp4s(path, run)
     # Cover a clip where embedded fonts account for most of the file.
     run("ffmpeg", "-nostdin", "-v", "error", "-i", str(path / "multi.mkv"), "-t", "2",
         "-map", "0:v", "-map", "0:a", "-map", "0:s", "-map", "0:t:0", "-c", "copy",
@@ -38,6 +43,32 @@ def fixture(path, run):
     with (path / "large.mkv").open("wb") as dest:
         dest.write((path / "multi.mkv").read_bytes())
         dest.truncate(32 << 20)
+
+
+def short_mp4s(path, run):
+    ff = ["ffmpeg", "-nostdin", "-v", "error", "-threads", "2"]
+    primary = str(path / "clip-seed.mp4")
+    run(*ff, "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=12",
+        "-f", "lavfi", "-i", "sine=frequency=440", "-t", "4",
+        "-c:a", "aac", "-c:v", "libx264", "-threads", "2", "-g", "12", primary)
+    for seconds in CLIP_DURATIONS:
+        for layout in ("fast", "tail"):
+            # No container suffix or channel hints are available to the worker.
+            dest = path / f"clip-{layout}-{seconds}"
+            flags = ["-movflags", "+faststart"] if layout == "fast" else []
+            run(*ff, "-stream_loop", "-1", "-i", primary, "-t", str(seconds),
+                "-c:v", "copy", "-ac", "6", "-c:a", "aac", *flags, "-f", "mp4", str(dest))
+            data = dest.read_bytes()
+            assert (data.index(b"moov") < data.index(b"mdat")) == (layout == "fast")
+
+    # Put more top-level headers before the index than the byte budget permits.
+    # Empty free boxes after mdat leave all sample offsets valid.
+    data = (path / "clip-tail-2").read_bytes()
+    index = data.index(b"moov") - 4
+    over = path / "clip-oversize"
+    over.write_bytes(data[:index] + b"\x00\x00\x00\x08free" * (1 << 18) + data[index:])
+    assert run("ffprobe", "-v", "error", "-select_streams", "a", "-show_entries",
+               "stream=channels", "-of", "csv=p=0", str(over)) == "6"
 
 
 def request(file="multi.mkv", **fields):
@@ -52,6 +83,10 @@ def expiry(seconds):
 
 def ranges(stack, engine, name, size):
     rows = engine("exec", stack.origin, "cat", "/tmp/" + name + "-ranges").splitlines()
+    return check_ranges(rows, size)
+
+
+def check_ranges(rows, size):
     assert 2 <= len(rows) <= 32
     total = 0
     offsets = []
@@ -59,11 +94,42 @@ def ranges(stack, engine, name, size):
         match = re.fullmatch(r"206 bytes=(\d+)-(\d+) (\d+)", row)
         assert match
         start, end, sent = map(int, match.groups())
-        assert 0 < end - start + 1 == sent <= 512 << 10
+        assert 0 <= start <= end < size and 0 < end - start + 1 == sent <= 512 << 10
         total += sent
         offsets.append(start)
     assert total <= (size * 15) // 16 and total <= 8 << 20
     return offsets
+
+
+def inspect_short_mp4s(stack, path, engine):
+    names = []
+    for seconds in CLIP_DURATIONS:
+        for layout in ("fast", "tail"):
+            name = f"clip-{layout}-{seconds}"
+            for _ in range(12):
+                names.append(name)
+                media = stack.rpc("ProbeMedia", request(name, container="mkv"))
+                assert media["container"] == "mp4" and media["videoCodec"] == "h264"
+                audio, = media["audioTracks"]
+                assert audio["codec"] == "aac" and audio["channels"] == 6
+
+    names.append("clip-oversize")
+    stack.rpc("ProbeMedia", request(names[-1]), "resource_exhausted")
+    groups = []
+    # Each inspection starts with the charged one-byte length request.
+    for row in engine("exec", stack.origin, "cat", "/tmp/clip-ranges").splitlines():
+        if row == "206 bytes=0-0 1":
+            groups.append([])
+        groups[-1].append(row)
+    for name, rows in zip(names, groups, strict=True):
+        file = path / name
+        offsets = check_ranges(rows, file.stat().st_size)
+        if name.startswith("clip-tail"):
+            index = file.read_bytes().index(b"moov") - 4
+            assert offsets[:3] == [0, 0, index] and any(0 < i < index for i in offsets[3:])
+    stack.empty()
+    print(f"PASS {len(names) - 1} bounded fast-start and tail-indexed MP4 probes, "
+          "5.1 AAC and over-budget refusal")
 
 
 def inspect(stack, path, engine):
@@ -95,6 +161,7 @@ def inspect(stack, path, engine):
     offsets = ranges(stack, engine, "tail", (path / "tail.mp4").stat().st_size)
     assert any(a > b for a, b in zip(offsets, offsets[1:]))
     print("PASS tail-indexed MP4 backward seek and short MKV with a large attachment")
+    inspect_short_mp4s(stack, path, engine)
     hdr = stack.rpc("ProbeMedia", request("hdr.mkv"))
     assert hdr["bitDepth"] == 10 and hdr["hdrProfile"] == "HDR_PROFILE_HDR10"
     assert not hdr.get("audioTracks") and not hdr.get("subtitleTracks")
@@ -115,7 +182,7 @@ def failures(stack):
     for key, value in (("intervalSeconds", 0), ("tileWidth", 0), ("tileHeight", 10000)):
         stack.rpc("GenerateTrickplay", {**request(), key: value}, "invalid_argument")
     for file, code in (("ignored", "failed_precondition"), ("bad-range", "data_loss"),
-                       ("redirect", "failed_precondition")):
+                       ("changed-length", "data_loss"), ("redirect", "failed_precondition")):
         stack.rpc("ProbeMedia", request(file), code)
     started = time.monotonic()
     with ThreadPoolExecutor(max_workers=1) as pool:

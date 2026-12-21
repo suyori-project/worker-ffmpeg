@@ -98,24 +98,32 @@ struct Packet {
 }
 
 impl Probe {
-    pub(crate) async fn inspect(cfg: &WorkerFfmpegConfig, port: u16) -> Result<Self, ConnectError> {
+    pub(crate) async fn inspect(
+        cfg: &WorkerFfmpegConfig,
+        port: u16,
+        tail_mp4: bool,
+    ) -> Result<Self, ConnectError> {
         let mut command = Command::new(&cfg.ffprobe_bin);
-        command
-            .args([
-                "-v",
-                "quiet",
-                "-print_format",
-                "json",
-                "-show_format",
-                "-show_streams",
-                "-show_entries",
-                FIELDS,
-                "-probesize",
-                "524288",
-                "-analyzeduration",
-                "500000",
-            ])
-            .args(input_args(port));
+        command.args([
+            "-v",
+            "quiet",
+            "-print_format",
+            "json",
+            "-show_format",
+            "-show_streams",
+            "-show_entries",
+            FIELDS,
+            "-probesize",
+            "524288",
+            "-analyzeduration",
+            "500000",
+        ]);
+        if tail_mp4 {
+            // Even a short clip needs a real HTTP seek to the trailing index
+            // instead of reading the intervening packet data sequentially.
+            command.args(["-short_seek_size", "1"]);
+        }
+        command.args(input_args(port));
         Self::run(command).await
     }
 
