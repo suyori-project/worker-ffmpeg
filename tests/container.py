@@ -1,18 +1,19 @@
 """Run against the production worker image and an independent HTTP media origin."""
-from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import json
 import os
-from pathlib import Path
 import socket
 import subprocess
 import sys
 import tempfile
 import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import urljoin
 from urllib.request import Request, urlopen
-import uuid
+
 import compatibility
 import inspection
 import metrics
@@ -215,8 +216,9 @@ def files(stack, dest):
         stack.start(code="resource_exhausted")
         fetch(url.rsplit("/", 2)[0] + "/invalid/stream.mp4", status=404)
         fetch(url.rsplit("/", 1)[0] + "/source.mkv", status=404)
+        compatibility.check_mp4_header(fetch, url)
         headers, body = fetch(url)
-        assert headers["Content-Type"] == "video/mp4" and b"moof" in body
+        assert headers["Content-Type"] == "video/mp4"
         assert int(result["outputStream"]["sizeBytes"]) == len(body)
         assert fetch(url, method="HEAD")[0]["Content-Length"] == str(len(body))
         headers, cut = fetch(url, headers={"Range": "bytes=50-149"}, status=206)
@@ -227,7 +229,7 @@ def files(stack, dest):
         out.write_bytes(body)
         decode(out)
         stack.stop(result)
-        print(f"PASS {expected}, fMP4, ranges, seek, decode, capacity and cleanup")
+        print(f"PASS {expected}, indexed MP4, ranges, seek, decode, capacity and cleanup")
 
 
 def hls(stack, dest):
@@ -373,6 +375,9 @@ def main():
             stack.stop(stack.start())
             print("PASS bad input, rejected redirect, expiry, restart and recovery")
         with stack.containers(Path(tmp), output_budget=1024):
+            stack.start(code="resource_exhausted")
+            stack.empty()
+            print("PASS MP4 output budget and temporary directory cleanup")
             inspection.scratch_failure(stack)
             metrics.output_limit(stack, fetch)
 

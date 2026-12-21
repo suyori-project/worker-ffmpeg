@@ -171,18 +171,15 @@ pub(crate) fn session_args(
             );
         }
         OutputFormat::Webm => args.extend(["-f".into(), "webm".into()]),
-        OutputFormat::Mp4 => {
-            args.extend(
-                [
-                    "-map_chapters",
-                    "0",
-                    "-movflags",
-                    "+frag_keyframe+delay_moov+default_base_moof+global_sidx",
-                    "-f",
-                    "mp4",
-                ]
-                .map(str::to_owned),
-            );
+        OutputFormat::Mp4 | OutputFormat::FragmentedMp4 => {
+            // The file is complete before serving. A full sample index lets
+            // browsers seek beyond the fragments they have already buffered.
+            let flags = if spec.output == OutputFormat::Mp4 {
+                "+faststart"
+            } else {
+                "+frag_keyframe+delay_moov+default_base_moof+global_sidx"
+            };
+            args.extend(["-map_chapters", "0", "-movflags", flags, "-f", "mp4"].map(str::to_owned));
         }
         OutputFormat::Hls => {
             if video {

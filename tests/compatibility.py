@@ -57,6 +57,38 @@ def frames(path):
     return [row.split(",")[-1].strip() for row in hashes.splitlines() if not row.startswith("#")]
 
 
+def check_mp4_header(fetch, url, *, fragmented=False, expected_frames=240):
+    # Read only the first range of the generated ten-second clip. A browser
+    # needs the duration and complete sample table before downloading the file.
+    headers, prefix = fetch(url, headers={"Range": "bytes=0-32767"}, status=206)
+    assert len(prefix) == 32768 < int(headers["Content-Range"].split("/")[-1])
+    # Inspect just the top-level boxes before the first media payload.
+    boxes = []
+    offset = 0
+    while offset + 8 <= len(prefix):
+        size = int.from_bytes(prefix[offset:offset + 4], "big")
+        boxes.append(prefix[offset + 4:offset + 8])
+        if boxes[-1] == b"mdat":
+            break
+        assert size >= 8
+        offset += size
+    assert boxes[-1] == b"mdat" and b"moov" in boxes
+    assert (b"moof" in boxes) == fragmented
+    if fragmented:
+        assert b"sidx" in boxes
+        return
+    metadata = json.loads(subprocess.check_output([
+        "ffprobe", "-v", "quiet", "-f", "mov", "-show_entries",
+        "stream=codec_type,start_time,duration,nb_frames", "-of", "json", "pipe:0",
+    ], input=prefix))
+    video, audio = metadata["streams"][:2]
+    assert video["codec_type"] == "video" and int(video["nb_frames"]) == expected_frames
+    assert audio["codec_type"] == "audio"
+    for track in (video, audio):
+        assert abs(float(track["duration"]) - 10) < 0.15
+        assert abs(float(track["start_time"])) < 0.08
+
+
 def delivered(stack, req, fetch, decode, path, mode, container, video, audio, pixel_format):
     result = stack.rpc("StartTransformSession", req)
     assert result["activeMode"] == "DELIVERY_MODE_" + mode
@@ -69,6 +101,12 @@ def delivered(stack, req, fetch, decode, path, mode, container, video, audio, pi
     assert headers["Content-Type"] == mime[container]
     assert fetch(output["streamUrl"], headers={"Range": "bytes=80-159"}, status=206)[1] == body[80:160]
     path.write_bytes(body)
+    if container == "mp4":
+        # Frame rate conversion can add a frame. Check the index against
+        # decoded output for transcodes and the exact source count for copies.
+        expected = len(frames(path)) if mode == "VIDEO_TRANSCODE" else 240
+        fragmented = "mp4" not in req["client"]["directContainers"]
+        check_mp4_header(fetch, output["streamUrl"], fragmented=fragmented, expected_frames=expected)
     data = streams(path)
     assert data["format"]["format_name"].startswith({"mp4": "mov,mp4", "mkv": "matroska",
                                                     "webm": "matroska,webm"}[container])
@@ -112,6 +150,13 @@ def main10(stack, source, dest, fetch, decode, fonts):
 
 def check(stack, source, dest, fetch, decode, fonts):
     main10(stack, source, dest, fetch, decode, fonts)
+
+    for containers in [("fmp4",), ("fmp4", "mp4")]:
+        path = dest / "layout.mp4"
+        result = delivered(stack, request(containers=containers), fetch, decode, path,
+                           "AUDIO_TRANSCODE", "mp4", "hevc", "aac", "yuv420p10le")
+        stack.stop(result)
+    print("PASS full duration and 240 samples in first MP4 range, explicit fMP4, seeks and cleanup")
 
     # A descriptor has no depth. Startup must inspect the actual stream.
     for req in [

@@ -190,6 +190,7 @@ fn outputs_match_codec_container_and_client_support() {
     limits.allow_audio_transcode = false;
     for (v, a, container, expected) in [
         ("h264", "aac", "mp4", Some(OutputFormat::Mp4)),
+        ("h264", "aac", "fMP4", Some(OutputFormat::FragmentedMp4)),
         ("h264", "aac", "hls", Some(OutputFormat::Hls)),
         ("av1", "opus", "webm", Some(OutputFormat::Webm)),
         ("h264", "aac", "webm", None),

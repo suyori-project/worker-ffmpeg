@@ -72,7 +72,7 @@ impl Session {
         let format = self.format?;
         if name == format.filename() {
             return Some(match format {
-                OutputFormat::Mp4 => "video/mp4",
+                OutputFormat::Mp4 | OutputFormat::FragmentedMp4 => "video/mp4",
                 OutputFormat::Webm => "video/webm",
                 OutputFormat::Matroska => "video/x-matroska",
                 OutputFormat::Hls => "application/vnd.apple.mpegurl",
