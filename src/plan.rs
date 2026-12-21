@@ -10,8 +10,10 @@ use HardwareAccelKind::HARDWARE_ACCEL_KIND_NONE as CPU;
 /// An output transport supported by the worker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutputFormat {
-    /// Seekable fragmented MP4.
+    /// Completed MP4 with a front-loaded sample index.
     Mp4,
+    /// Fragmented MP4 for clients that only advertise fMP4.
+    FragmentedMp4,
     /// Matroska, preserving supported embedded tracks.
     Matroska,
     /// WebM for VP8, VP9 or AV1 with Opus/Vorbis.
@@ -23,7 +25,7 @@ pub enum OutputFormat {
 impl OutputFormat {
     pub(crate) fn filename(self) -> &'static str {
         match self {
-            Self::Mp4 => "stream.mp4",
+            Self::Mp4 | Self::FragmentedMp4 => "stream.mp4",
             Self::Matroska => "stream.mkv",
             Self::Webm => "stream.webm",
             Self::Hls => "index.m3u8",
@@ -32,7 +34,7 @@ impl OutputFormat {
 
     pub(crate) fn container(self) -> &'static str {
         match self {
-            Self::Mp4 => "mp4",
+            Self::Mp4 | Self::FragmentedMp4 => "mp4",
             Self::Matroska => "mkv",
             Self::Webm => "webm",
             Self::Hls => "hls",
@@ -173,11 +175,15 @@ fn choose_container(
     {
         return Some(OutputFormat::Webm);
     }
-    if (supports("mp4") || supports("fmp4"))
-        && matches!(v.as_str(), "h264" | "hevc" | "av1" | "vp9")
+    if matches!(v.as_str(), "h264" | "hevc" | "av1" | "vp9")
         && matches!(a.as_str(), "aac" | "ac3" | "eac3" | "opus" | "mp3")
     {
-        return Some(OutputFormat::Mp4);
+        if supports("mp4") {
+            return Some(OutputFormat::Mp4);
+        }
+        if supports("fmp4") {
+            return Some(OutputFormat::FragmentedMp4);
+        }
     }
     // The browser's Matroska demuxer supports a subset of its codec list.
     // Use it only when no compatible WebM or MP4 target is available.

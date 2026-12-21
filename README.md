@@ -36,7 +36,11 @@ Compare `suyori_worker_slots_in_use` with `suyori_worker_slots` for each `pool`.
 
 ## Playback behavior
 
-The worker probes actual source tracks and checks the output for video packets. It selects the first video and audio tracks. It serves completed fragmented MP4, Matroska or WebM files with HTTP range support. File startup includes time to produce the complete file, so set the core plugin timeout accordingly. Clients that support HLS can advertise `hls` for progressive H.264 video transcodes. A playable playlist and first segment must exist before the session is returned.
+The worker probes actual source tracks and checks the output for video packets. It selects the first video and audio tracks. It serves completed MP4, Matroska or WebM files with HTTP range support. Allow time to finish the file and its index when setting the Core plugin timeout.
+
+For MP4 output, advertise `mp4` in `direct_containers` to put the complete index at the start of the file. This lets browsers read the duration and seek ahead while the video downloads. Players that require fragmented MP4 should advertise `fmp4` without `mp4`.
+
+Clients that support HLS can advertise `hls` for progressive H.264 video transcodes. A playable playlist and first segment must exist before the session is returned.
 
 For the web client with the `html5-video` engine, the worker prefers compatible WebM or MP4 output. It uses Matroska only for VP9 or AV1 with Opus. Native players can still request Matroska to keep supported embedded tracks.
 
