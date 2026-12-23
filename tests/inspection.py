@@ -72,7 +72,7 @@ def short_mp4s(path, run):
 
 
 def request(file="multi.mkv", **fields):
-    return {"sourceStream": {"streamUrl": "http://source:8080/" + file,
+    return {"sourceStream": {"streamUrl": "http://media-relay:8080/" + file,
                              "requiredHeaders": {"X-Fixture": "worker"},
                              "supportsByteRange": True, **fields}}
 

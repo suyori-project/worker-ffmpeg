@@ -20,8 +20,8 @@ sha2 = "0.10"
 tempfile = "3"
 tower-http = { version = "0.6", features = ["cors", "fs"] }
 tower-service = "0.3"
-suyori-contracts = { version = "0.1.0", git = "https://github.com/suyori-project/sdk-rust", rev = "f2deb85345679ed53352d5b0cf6e57e44abe9209" }
-suyori-plugin-sdk = { version = "0.1.0", git = "https://github.com/suyori-project/sdk-rust", rev = "f2deb85345679ed53352d5b0cf6e57e44abe9209" }
+suyori-contracts = { version = "0.1.0", git = "https://github.com/suyori-project/sdk-rust", rev = "e7c42876aa38ca6583b03836f752f16bc0d8e273" }
+suyori-plugin-sdk = { version = "0.1.0", git = "https://github.com/suyori-project/sdk-rust", rev = "e7c42876aa38ca6583b03836f752f16bc0d8e273" }
 thiserror = "2"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tracing = "0.1"

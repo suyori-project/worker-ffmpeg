@@ -31,7 +31,7 @@ fn sample_stream(video: &str, audio: &str, hdr: HdrProfile, height: u32) -> Medi
     MediaStreamDescriptor {
         session_id: "src-session-1".into(),
         delivery_mode: EnumValue::from(DeliveryMode::DELIVERY_MODE_DIRECT_STREAM),
-        stream_url: "https://cdn.example.test/media/episode-01.mkv".into(),
+        stream_url: "https://media-relay.example.test/media/streams/ticket-1".into(),
         container: "mkv".into(),
         video_codec: video.into(),
         audio_codec: audio.into(),
@@ -58,7 +58,6 @@ fn browser_client(subtitles: &[&str], hdr: &[HdrProfile]) -> ClientCapabilities 
         max_audio_channels: 2,
         supports_embedded_fonts: true,
         supports_chapters: true,
-        supports_direct_redirect: true,
         ..Default::default()
     }
 }
@@ -81,7 +80,7 @@ use HdrProfile::*;
 
 fn settings() -> WorkerFfmpegConfig {
     WorkerFfmpegConfig {
-        allowed_origins: vec!["https://cdn.example.test".into()],
+        media_relay_origin: "https://media-relay.example.test".into(),
         ..Default::default()
     }
 }
@@ -186,15 +185,17 @@ fn constrained_cascade_checks_media_policy_and_available_hardware() {
 fn outputs_match_codec_container_and_client_support() {
     let mut client = browser_client(&["ass"], &[HDR_PROFILE_SDR]);
     client.video_codecs.push("av01".into());
+    client.video_codecs.push("hevc".into());
     let mut limits = permissive_limits();
     limits.allow_audio_transcode = false;
     for (v, a, container, expected) in [
         ("h264", "aac", "mp4", Some(OutputFormat::Mp4)),
         ("h264", "aac", "fMP4", Some(OutputFormat::FragmentedMp4)),
         ("h264", "aac", "hls", Some(OutputFormat::Hls)),
+        ("hevc", "aac", "hls", Some(OutputFormat::HlsFmp4)),
+        ("av1", "opus", "hls", Some(OutputFormat::HlsFmp4)),
         ("av1", "opus", "webm", Some(OutputFormat::Webm)),
         ("h264", "aac", "webm", None),
-        ("av1", "aac", "hls", None),
         ("avc", "aac", "matroska", Some(OutputFormat::Matroska)),
         ("avc", "aac", "unknown", None),
     ] {
@@ -207,13 +208,48 @@ fn outputs_match_codec_container_and_client_support() {
                 &[]
             )
             .output,
-            expected
+            expected,
+            "codec {v}/{a} in {container}"
         );
     }
 }
 
 #[test]
-fn encoder_commands_are_shell_free_and_use_only_the_relay() {
+fn v1_1_webgpu_capabilities_enable_supplemental_codecs_tonemapping_and_jassub() {
+    let mut client = browser_client(&[], &[]);
+    client.supports_webgpu = true;
+    client.supports_tone_mapping = true;
+    client.supplemental_video_codecs = vec!["hevc".into()];
+    client.supplemental_audio_codecs = vec!["flac".into()];
+    client.supported_subtitle_renderers = vec!["jassub".into()];
+    client.direct_containers = vec!["mkv".into(), "mp4".into()];
+    client.max_height = 2160;
+    let limits = permissive_limits();
+
+    let hdr = sample_stream("hevc", "flac", HDR_PROFILE_HDR10, 2160);
+    let plan = plan_transform(&hdr, &client, &limits, &[HARDWARE_ACCEL_KIND_NONE]);
+    assert!(plan.feasible);
+    assert_eq!(plan.planned_mode, DELIVERY_MODE_LOSSLESS_REMUX);
+    assert_eq!(plan.output, Some(OutputFormat::Matroska));
+
+    // jassub renderer satisfies preserve_ass_subtitles even for non-MKV video transcode.
+    let mut transcode_client = browser_client(&[], &[HDR_PROFILE_SDR]);
+    transcode_client.supported_subtitle_renderers = vec!["jassub".into()];
+    let mut transcode_limits = permissive_limits();
+    transcode_limits.allow_lossless_remux = false;
+    transcode_limits.allow_audio_transcode = false;
+    let plan = plan_transform(
+        &sample_stream("hevc", "aac", HDR_PROFILE_SDR, 1080),
+        &transcode_client,
+        &transcode_limits,
+        &[HARDWARE_ACCEL_KIND_NONE],
+    );
+    assert!(plan.feasible);
+    assert_eq!(plan.planned_mode, DELIVERY_MODE_VIDEO_TRANSCODE);
+}
+
+#[test]
+fn encoder_commands_are_shell_free_progressive_and_use_only_the_relay() {
     let mut spec = FfmpegInvocation {
         input_port: 5050,
         mode: DELIVERY_MODE_VIDEO_TRANSCODE,
@@ -248,6 +284,27 @@ fn encoder_commands_are_shell_free_and_use_only_the_relay() {
         assert!(!args.iter().any(|s| s == "-headers"));
         assert_eq!(args.last().unwrap(), "/tmp/test with spaces/index.m3u8");
     }
+
+    spec.mode = DELIVERY_MODE_LOSSLESS_REMUX;
+    spec.output = OutputFormat::Mp4;
+    let mp4_args = build_ffmpeg_args(&spec);
+    assert!(
+        mp4_args
+            .windows(2)
+            .any(|w| w == ["-movflags", "+frag_keyframe+delay_moov+default_base_moof"])
+    );
+    assert!(!mp4_args.iter().any(|s| s.contains("faststart")));
+
+    spec.output = OutputFormat::HlsFmp4;
+    let hls_fmp4_args = build_ffmpeg_args(&spec);
+    for pair in [
+        ["-hls_segment_type", "fmp4"],
+        ["-hls_fmp4_init_filename", "init.mp4"],
+        ["-hls_playlist_type", "event"],
+    ] {
+        assert!(hls_fmp4_args.windows(2).any(|w| w == pair));
+    }
+
     spec.output = OutputFormat::Matroska;
     for (mode, audio) in [
         (DELIVERY_MODE_LOSSLESS_REMUX, "copy"),
@@ -268,21 +325,24 @@ fn encoder_commands_are_shell_free_and_use_only_the_relay() {
 }
 
 #[test]
-fn settings_deny_unbounded_and_ambiguous_targets() {
+fn settings_require_single_media_relay_origin_and_deny_ambiguous_targets() {
     assert!(WorkerFfmpegConfig::default().validate().is_err());
     for bad in [
+        "",
         "file:///tmp/x",
         "https://trusted.test/path",
-        "http://user@cdn.example.test",
-        "https://cdn.example.test?a=b",
+        "http://user@media-relay.example.test",
+        "https://media-relay.example.test?a=b",
+        "https://relay-a.example.test,https://relay-b.example.test",
     ] {
         assert!(
             WorkerFfmpegConfig {
-                allowed_origins: vec![bad.into()],
+                media_relay_origin: bad.into(),
                 ..settings()
             }
             .validate()
-            .is_err()
+            .is_err(),
+            "expected invalid relay origin `{bad}`"
         );
     }
     assert!(
@@ -304,7 +364,7 @@ fn settings_deny_unbounded_and_ambiguous_targets() {
 }
 
 #[tokio::test]
-async fn rpc_rejects_local_paths_untrusted_origins_and_unsafe_headers() {
+async fn rpc_rejects_local_paths_non_relay_origins_ssrf_and_unsafe_headers() {
     let worker = WorkerFfmpegPlugin::try_new(settings()).unwrap();
     let client = test_client(worker.server().into_router());
     let mut req = PlanTransformRequest {
@@ -317,21 +377,27 @@ async fn rpc_rejects_local_paths_untrusted_origins_and_unsafe_headers() {
         "/etc/passwd",
         "file:///tmp/movie",
         "-f lavfi",
-        "https://cdn.example.test.org/video",
-        "http://cdn.example.test/video",
-        "https://cdn.example.test:8443/video",
-        "https://user@cdn.example.test/video",
+        "https://media-relay.example.test.evil/video",
+        "http://media-relay.example.test/video",
+        "https://media-relay.example.test:8443/video",
+        "https://user@media-relay.example.test/video",
+        "http://127.0.0.1:8081/healthz",
+        "http://169.254.169.254/latest/meta-data/",
+        "https://media-relay.example.test/media\\..\\secret",
     ] {
         source.stream_url = bad.into();
         req.source_stream = MessageField::some(source.clone());
         assert_eq!(
             client.plan_transform(req.clone()).await.unwrap_err().code,
-            ErrorCode::InvalidArgument
+            ErrorCode::InvalidArgument,
+            "expected rejection for `{bad}`"
         );
     }
-    source.stream_url = "https://cdn.example.test/movie".into();
+    source.stream_url = "https://media-relay.example.test/media/streams/ticket-1".into();
     for (name, value) in [
         ("Host", "other.test"),
+        ("Proxy-Connection", "keep-alive"),
+        ("Forwarded", "for=127.0.0.1"),
         ("Cookie", "one\r\nTwo: another"),
         ("Authorization", "bad\nvalue"),
     ] {
@@ -394,4 +460,20 @@ async fn missing_tools_fail_closed() {
         );
         assert_eq!(worker.active_session_count(), 0);
     }
+}
+
+#[test]
+fn repository_passes_static_provider_agnosticism_gate() {
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/check_provider_agnostic.py");
+    let output = std::process::Command::new("python3")
+        .arg(&script)
+        .output()
+        .expect("python3 must run static provider-agnosticism gate");
+    assert!(
+        output.status.success(),
+        "provider-agnosticism gate failed:\n{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }

@@ -152,6 +152,9 @@ pub(crate) fn session_args(
 
     match spec.output {
         OutputFormat::Matroska => {
+            if video {
+                args.extend(["-force_key_frames".into(), "expr:gte(t,n_forced*2)".into()]);
+            }
             args.extend(
                 [
                     "-map",
@@ -164,24 +167,46 @@ pub(crate) fn session_args(
                     "copy",
                     "-map_chapters",
                     "0",
+                    "-flush_packets",
+                    "1",
                     "-f",
                     "matroska",
                 ]
                 .map(str::to_owned),
             );
         }
-        OutputFormat::Webm => args.extend(["-f".into(), "webm".into()]),
-        OutputFormat::Mp4 | OutputFormat::FragmentedMp4 => {
-            // The file is complete before serving. A full sample index lets
-            // browsers seek beyond the fragments they have already buffered.
-            let flags = if spec.output == OutputFormat::Mp4 {
-                "+faststart"
-            } else {
-                "+frag_keyframe+delay_moov+default_base_moof+global_sidx"
-            };
-            args.extend(["-map_chapters", "0", "-movflags", flags, "-f", "mp4"].map(str::to_owned));
+        OutputFormat::Webm => {
+            if video {
+                args.extend(["-force_key_frames".into(), "expr:gte(t,n_forced*2)".into()]);
+            }
+            args.extend([
+                "-flush_packets".into(),
+                "1".into(),
+                "-f".into(),
+                "webm".into(),
+            ]);
         }
-        OutputFormat::Hls => {
+        OutputFormat::Mp4 | OutputFormat::FragmentedMp4 => {
+            if video {
+                args.extend(["-force_key_frames".into(), "expr:gte(t,n_forced*2)".into()]);
+            }
+            // Emit fragmented MP4 progressively so clients can begin playback
+            // on the first keyframe fragment without waiting for full completion.
+            args.extend(
+                [
+                    "-map_chapters",
+                    "0",
+                    "-movflags",
+                    "+frag_keyframe+delay_moov+default_base_moof",
+                    "-flush_packets",
+                    "1",
+                    "-f",
+                    "mp4",
+                ]
+                .map(str::to_owned),
+            );
+        }
+        OutputFormat::Hls | OutputFormat::HlsFmp4 => {
             if video {
                 args.extend([
                     "-force_key_frames".into(),
@@ -197,12 +222,28 @@ pub(crate) fn session_args(
                 "event".into(),
                 "-hls_flags".into(),
                 "temp_file".into(),
-                "-hls_segment_filename".into(),
-                spec.output_dir
-                    .join("seg_%05d.ts")
-                    .to_string_lossy()
-                    .into_owned(),
             ]);
+            if spec.output == OutputFormat::HlsFmp4 {
+                args.extend([
+                    "-hls_segment_type".into(),
+                    "fmp4".into(),
+                    "-hls_fmp4_init_filename".into(),
+                    "init.mp4".into(),
+                    "-hls_segment_filename".into(),
+                    spec.output_dir
+                        .join("seg_%05d.m4s")
+                        .to_string_lossy()
+                        .into_owned(),
+                ]);
+            } else {
+                args.extend([
+                    "-hls_segment_filename".into(),
+                    spec.output_dir
+                        .join("seg_%05d.ts")
+                        .to_string_lossy()
+                        .into_owned(),
+                ]);
+            }
         }
     }
     args.push(

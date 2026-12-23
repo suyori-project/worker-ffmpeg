@@ -10,16 +10,18 @@ use HardwareAccelKind::HARDWARE_ACCEL_KIND_NONE as CPU;
 /// An output transport supported by the worker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutputFormat {
-    /// Completed MP4 with a front-loaded sample index.
+    /// Progressive fragmented MP4 for standard `mp4` clients.
     Mp4,
-    /// Fragmented MP4 for clients that only advertise fMP4.
+    /// Progressive fragmented MP4 for clients that advertise `fmp4`.
     FragmentedMp4,
-    /// Matroska, preserving supported embedded tracks.
+    /// Progressive Matroska, preserving supported embedded tracks.
     Matroska,
-    /// WebM for VP8, VP9 or AV1 with Opus/Vorbis.
+    /// Progressive WebM for VP8, VP9 or AV1 with Opus/Vorbis.
     Webm,
-    /// HLS with H.264 video and AAC audio.
+    /// Progressive HLS with MPEG-TS segments (H.264 + AAC).
     Hls,
+    /// Progressive HLS with fragmented MP4 segments (HEVC/AV1/VP9/H.264).
+    HlsFmp4,
 }
 
 impl OutputFormat {
@@ -28,7 +30,7 @@ impl OutputFormat {
             Self::Mp4 | Self::FragmentedMp4 => "stream.mp4",
             Self::Matroska => "stream.mkv",
             Self::Webm => "stream.webm",
-            Self::Hls => "index.m3u8",
+            Self::Hls | Self::HlsFmp4 => "index.m3u8",
         }
     }
 
@@ -37,8 +39,12 @@ impl OutputFormat {
             Self::Mp4 | Self::FragmentedMp4 => "mp4",
             Self::Matroska => "mkv",
             Self::Webm => "webm",
-            Self::Hls => "hls",
+            Self::Hls | Self::HlsFmp4 => "hls",
         }
+    }
+
+    pub(crate) fn is_hls(self) -> bool {
+        matches!(self, Self::Hls | Self::HlsFmp4)
     }
 }
 
@@ -78,11 +84,22 @@ pub fn plan_transform(
     available: &[HardwareAccelKind],
 ) -> TransformPlan {
     let hdr = normalized_hdr_profile(source.hdr_profile);
-    let copy_video = matches_codec(&client.video_codecs, &source.video_codec)
-        && (client.max_height == 0 || source.height <= client.max_height)
+    let copy_video = matches_codec_any(
+        &client.video_codecs,
+        &client.supplemental_video_codecs,
+        &source.video_codec,
+    ) && (client.max_height == 0 || source.height <= client.max_height)
         && client_supports_hdr(client, hdr);
-    let copy_audio = matches_codec(&client.audio_codecs, &source.audio_codec);
-    let aac = matches_codec(&client.audio_codecs, "aac");
+    let copy_audio = matches_codec_any(
+        &client.audio_codecs,
+        &client.supplemental_audio_codecs,
+        &source.audio_codec,
+    );
+    let aac = matches_codec_any(
+        &client.audio_codecs,
+        &client.supplemental_audio_codecs,
+        "aac",
+    );
 
     for (mode, allowed, video, audio) in [
         (
@@ -102,7 +119,11 @@ pub fn plan_transform(
             limits.allow_video_transcode
                 && (client.max_bit_depth == 0 || client.max_bit_depth >= 8)
                 && aac
-                && matches_codec(&client.video_codecs, "h264"),
+                && matches_codec_any(
+                    &client.video_codecs,
+                    &client.supplemental_video_codecs,
+                    "h264",
+                ),
             "h264",
             "aac",
         ),
@@ -120,10 +141,7 @@ pub fn plan_transform(
             }
             if limits.preserve_ass_subtitles
                 && output != OutputFormat::Matroska
-                && !client
-                    .subtitle_formats
-                    .iter()
-                    .any(|s| matches!(s.to_ascii_lowercase().as_str(), "ass" | "ssa"))
+                && !client_supports_ass(client)
             {
                 return TransformPlan::reject(
                     "preserve_ass_subtitles requires a compatible subtitle renderer",
@@ -190,10 +208,28 @@ fn choose_container(
     if matroska && matches!(v.as_str(), "vp9" | "av1") && a == "opus" {
         return Some(OutputFormat::Matroska);
     }
-    if supports("hls") && v == "h264" && a == "aac" {
-        return Some(OutputFormat::Hls);
+    if supports("hls") {
+        if v == "h264" && a == "aac" {
+            return Some(OutputFormat::Hls);
+        }
+        if matches!(v.as_str(), "h264" | "hevc" | "av1" | "vp9")
+            && matches!(a.as_str(), "aac" | "ac3" | "eac3" | "opus" | "mp3")
+        {
+            return Some(OutputFormat::HlsFmp4);
+        }
     }
     None
+}
+
+pub(crate) fn client_supports_ass(client: &ClientCapabilities) -> bool {
+    client
+        .subtitle_formats
+        .iter()
+        .any(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "ass" | "ssa"))
+        || client
+            .supported_subtitle_renderers
+            .iter()
+            .any(|r| matches!(r.trim().to_ascii_lowercase().as_str(), "jassub" | "libass"))
 }
 
 fn html5_web(client: &ClientCapabilities) -> bool {
@@ -236,6 +272,9 @@ pub(crate) fn is_hdr_profile(profile: HdrProfile) -> bool {
 }
 
 fn client_supports_hdr(client: &ClientCapabilities, required: HdrProfile) -> bool {
+    if client.supports_tone_mapping {
+        return true;
+    }
     if client.hdr_profiles.is_empty() {
         return required == HdrProfile::HDR_PROFILE_SDR;
     }
@@ -243,6 +282,10 @@ fn client_supports_hdr(client: &ClientCapabilities, required: HdrProfile) -> boo
         .hdr_profiles
         .iter()
         .any(|p| normalized_hdr_profile(*p) == required)
+}
+
+fn matches_codec_any(primary: &[String], supplemental: &[String], required: &str) -> bool {
+    matches_codec(primary, required) || matches_codec(supplemental, required)
 }
 
 fn matches_codec(supported: &[String], required: &str) -> bool {

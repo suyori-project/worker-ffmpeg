@@ -9,7 +9,7 @@ use suyori_plugin_sdk::conformance::{MediaFixtures, assert_plugin_conformance_ur
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let endpoint = std::env::var("WORKER_FIXTURE_ENDPOINT")?.parse()?;
     let mut source = MediaStreamDescriptor {
-        stream_url: "http://source:8080/styled.mkv".into(),
+        stream_url: "http://media-relay:8080/styled.mkv".into(),
         video_codec: "h264".into(),
         audio_codec: "aac".into(),
         container: "mkv".into(),

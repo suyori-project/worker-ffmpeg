@@ -1,5 +1,5 @@
-//! A session owns its slot, temporary files and running work. Dropping an
-//! in-flight start or a published session releases all of them.
+//! A session owns its slot, temporary files and running work. Dropping or
+//! closing an in-flight start or a published session releases all of them.
 use std::process::Stdio;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -12,7 +12,7 @@ use suyori_contracts::suyori::plugin::v1::{
 };
 use tempfile::TempDir;
 use tokio::process::Command;
-use tokio::sync::OwnedSemaphorePermit;
+use tokio::sync::{OwnedSemaphorePermit, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 use uuid::Uuid;
@@ -25,6 +25,7 @@ use crate::{
     plan_transform,
     probe::Probe,
     process::Running,
+    progressive::{self, OutputState, ReadyProbe},
     source::Upstream,
     trickplay::{Preview, Video},
 };
@@ -34,8 +35,10 @@ pub(crate) struct Session {
     pub expires: Instant,
     _permit: OwnedSemaphorePermit,
     format: Option<OutputFormat>,
+    pub output_state: watch::Receiver<OutputState>,
     tasks: Vec<JoinHandle<()>>,
     files: Files,
+    pending_subtitles: Files,
     pub preview: Option<Preview>,
 }
 
@@ -48,21 +51,41 @@ impl Drop for Session {
 }
 
 impl Session {
+    pub(crate) async fn close(mut self) {
+        for task in self.tasks.drain(..) {
+            task.abort();
+            let _ = task.await;
+        }
+        drop(self);
+    }
+
     pub(crate) fn preview_only(
         dir: TempDir,
         permit: OwnedSemaphorePermit,
         expires: Instant,
         files: Files,
     ) -> Self {
+        let (_, output_state) = watch::channel(OutputState::Complete);
         Self {
             dir,
             expires,
             _permit: permit,
             format: None,
+            output_state,
             tasks: vec![],
             files,
+            pending_subtitles: Files::new(),
             preview: None,
         }
+    }
+
+    pub fn is_progressive_stream(&self, name: &str) -> bool {
+        self.format
+            .is_some_and(|fmt| !fmt.is_hls() && name == fmt.filename())
+    }
+
+    pub fn pending_subtitle_mime(&self, name: &str) -> Option<&'static str> {
+        self.pending_subtitles.get(name).copied()
     }
 
     pub fn content_type(&self, name: &str) -> Option<&'static str> {
@@ -75,21 +98,28 @@ impl Session {
                 OutputFormat::Mp4 | OutputFormat::FragmentedMp4 => "video/mp4",
                 OutputFormat::Webm => "video/webm",
                 OutputFormat::Matroska => "video/x-matroska",
-                OutputFormat::Hls => "application/vnd.apple.mpegurl",
+                OutputFormat::Hls | OutputFormat::HlsFmp4 => "application/vnd.apple.mpegurl",
             });
         }
-        if format == OutputFormat::Hls
-            && name
-                .strip_prefix("seg_")
-                .and_then(|s| s.strip_suffix(".ts"))
-                .is_some_and(|s| {
-                    (5..=10).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit())
-                })
-        {
+        if format == OutputFormat::Hls && is_numbered_segment(name, ".ts") {
             return Some("video/mp2t");
+        }
+        if format == OutputFormat::HlsFmp4 {
+            if name == "init.mp4" {
+                return Some("video/mp4");
+            }
+            if is_numbered_segment(name, ".m4s") {
+                return Some("video/iso.segment");
+            }
         }
         None
     }
+}
+
+fn is_numbered_segment(name: &str, suffix: &str) -> bool {
+    name.strip_prefix("seg_")
+        .and_then(|s| s.strip_suffix(suffix))
+        .is_some_and(|s| (5..=10).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit()))
 }
 
 impl WorkerFfmpegPlugin {
@@ -216,16 +246,16 @@ impl WorkerFfmpegPlugin {
             relay: Arc::new(relay),
         };
         let mut running = true;
+        let mut ready_probe: Option<ReadyProbe> = None;
         loop {
             if process.finished(dir.path(), cfg.max_output_bytes).await? {
                 running = false;
                 break;
             }
-            // Subtitle muxers must flush every cue before a client can fetch a complete sidecar.
-            if format == OutputFormat::Hls
-                && !extraction.has_subtitles()
-                && dir.path().join("index.m3u8").is_file()
+            if extraction.fonts_ready(dir.path()).await
+                && let Some(target) = progressive::first_playable(format, dir.path()).await
             {
+                ready_probe = Some(target);
                 break;
             }
             sleep(Duration::from_millis(50)).await;
@@ -235,12 +265,24 @@ impl WorkerFfmpegPlugin {
         let file = tokio::fs::metadata(&path)
             .await
             .map_err(|_| ConnectError::data_loss("no output produced"))?;
-        let probe_path = if format == OutputFormat::Hls {
-            dir.path().join("seg_00000.ts")
-        } else {
-            path
+        let produced = match &ready_probe {
+            Some(target) => Probe::output_ready(cfg, target).await?,
+            None => match format {
+                OutputFormat::Hls => Probe::output(cfg, &dir.path().join("seg_00000.ts")).await?,
+                OutputFormat::HlsFmp4 => {
+                    Probe::output_ready(
+                        cfg,
+                        &ReadyProbe::Concat {
+                            first: dir.path().join("init.mp4"),
+                            second: dir.path().join("seg_00000.m4s"),
+                            format: "mp4",
+                        },
+                    )
+                    .await?
+                }
+                _ => Probe::output(cfg, &path).await?,
+            },
         };
-        let produced = Probe::output(cfg, &probe_path).await?;
         let mut output = produced.describe()?;
         if !accepts_depth(&client, &output.video_codec, produced.video()?.bit_depth()) {
             return Err(ConnectError::failed_precondition(
@@ -259,14 +301,25 @@ impl WorkerFfmpegPlugin {
         let id = Uuid::now_v7().to_string();
         let base = self.session_url(&id)?;
         let url = format!("{base}/{}", format.filename());
-        let (embedded_subtitles, files) = extraction.finish(dir.path(), &id, &base).await?;
+        let (fonts, mut files) = extraction.publish_fonts(dir.path(), &base).await?;
+        let (embedded_subtitles, pending_subtitles) =
+            extraction.prepare_subtitles(&id, &base, fonts);
+        let (state_tx, output_state, pending_files, monitor_subtitles) = if running {
+            let (tx, rx) = watch::channel(OutputState::Writing);
+            let pending_map = pending_subtitles.pending_files();
+            (Some(tx), rx, pending_map, Some(pending_subtitles))
+        } else {
+            files.extend(pending_subtitles.validate_all(dir.path()).await?);
+            let (_, rx) = watch::channel(OutputState::Complete);
+            (None, rx, Files::new(), None)
+        };
         let chapters = input.chapters(req.start_position_seconds);
         let lifetime = Duration::from_secs(cfg.session_ttl_secs);
         output.session_id = id.clone();
         output.stream_url = url.clone();
         output.delivery_mode = plan.planned_mode.into();
         output.container = format.container().into();
-        output.supports_byte_range = format != OutputFormat::Hls;
+        output.supports_byte_range = !running && !format.is_hls();
         if output.supports_byte_range {
             output.size_bytes = file.len();
         }
@@ -284,8 +337,10 @@ impl WorkerFfmpegPlugin {
             expires: Instant::now() + lifetime,
             _permit: permit,
             format: Some(format),
+            output_state,
             tasks: vec![],
             files,
+            pending_subtitles: pending_files,
             preview: None,
         };
         let trickplay = input.duration(req.start_position_seconds).map(|duration| {
@@ -306,10 +361,13 @@ impl WorkerFfmpegPlugin {
             session.tasks.push(task);
             sheet
         });
-        if running {
-            session.tasks.push(tokio::spawn(
-                process.monitor(Arc::downgrade(&self.inner), id.clone()),
-            ));
+        if let (Some(tx), Some(subs)) = (state_tx, monitor_subtitles) {
+            session.tasks.push(tokio::spawn(process.monitor(
+                Arc::downgrade(&self.inner),
+                id.clone(),
+                tx,
+                subs,
+            )));
         }
         self.publish(id.clone(), session).await?;
         Ok(StartTransformSessionResponse {
@@ -341,10 +399,20 @@ async fn reap(owner: Weak<Inner>) {
         let Some(inner) = owner.upgrade() else {
             return;
         };
-        inner
-            .sessions
-            .lock()
-            .await
-            .retain(|_, session| session.expires > Instant::now());
+        let expired: Vec<_> = {
+            let mut sessions = inner.sessions.lock().await;
+            let now = Instant::now();
+            let ids: Vec<String> = sessions
+                .iter()
+                .filter(|(_, session)| session.expires <= now)
+                .map(|(id, _)| id.clone())
+                .collect();
+            ids.into_iter()
+                .filter_map(|id| sessions.remove(&id))
+                .collect()
+        };
+        for session in expired {
+            session.close().await;
+        }
     }
 }

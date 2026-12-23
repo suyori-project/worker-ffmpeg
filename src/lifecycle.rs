@@ -97,6 +97,25 @@ impl PluginLifecycle for WorkerFfmpegPlugin {
             }
         }
 
+        if cfg.fields.contains_key("allowed_origins") {
+            validation = validation
+                .with_error("remove allowed_origins; configure a single media_relay_origin");
+        }
+
+        if let Some(relay_val) = cfg.fields.get("media_relay_origin") {
+            match &relay_val.kind {
+                Some(value::Kind::StringValue(raw)) => {
+                    if let Err(err) = validate_relay_origin(raw) {
+                        validation = validation.with_error(err.to_string());
+                    }
+                }
+                _ => {
+                    validation = validation
+                        .with_error("media_relay_origin must be a single valid http/https origin");
+                }
+            }
+        }
+
         if let Some(max_val) = cfg.fields.get("max_concurrent_sessions") {
             match &max_val.kind {
                 Some(value::Kind::NumberValue(n))

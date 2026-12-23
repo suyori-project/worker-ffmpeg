@@ -8,6 +8,7 @@ use tokio::{fs, io::AsyncReadExt};
 
 use crate::{
     OutputFormat, PLUGIN_ID,
+    plan::client_supports_ass,
     probe::{Probe, Stream},
 };
 
@@ -45,10 +46,11 @@ impl Extraction {
                 .iter()
                 .any(|s| s.eq_ignore_ascii_case(fmt))
         };
+        let supports_ass = client_supports_ass(client);
         let mut styled = false;
         for s in probe.streams.iter().filter(|s| s.codec_type == "subtitle") {
             let kind = match s.codec_name.as_str() {
-                "ass" | "ssa" if supports("ass") || supports("ssa") => {
+                "ass" | "ssa" if supports_ass => {
                     styled = true;
                     s.codec_name.as_str()
                 }
@@ -99,8 +101,15 @@ impl Extraction {
         Ok(plan)
     }
 
-    pub fn has_subtitles(&self) -> bool {
-        !self.subtitles.is_empty()
+    pub async fn fonts_ready(&self, dir: &Path) -> bool {
+        for &(index, size) in &self.fonts {
+            let path = dir.join(format!("font-{index}.bin"));
+            match fs::metadata(&path).await {
+                Ok(meta) if meta.len() >= size => {}
+                _ => return false,
+            }
+        }
+        true
     }
 
     pub fn dump_fonts(&self, args: &mut Vec<String>, dir: &Path) {
@@ -135,15 +144,14 @@ impl Extraction {
         }
     }
 
-    pub async fn finish(
-        self,
+    pub async fn publish_fonts(
+        &self,
         dir: &Path,
-        session_id: &str,
         base: &str,
-    ) -> Result<(Vec<SubtitleTrack>, Files), ConnectError> {
+    ) -> Result<(Vec<String>, Files), ConnectError> {
         let mut files = Files::new();
         let mut fonts = Vec::new();
-        for (index, size) in self.fonts {
+        for &(index, size) in &self.fonts {
             let path = dir.join(format!("font-{index}.bin"));
             let (len, prefix) = inspect(&path).await?;
             if len != size {
@@ -161,18 +169,19 @@ impl Extraction {
             fonts.push(format!("{base}/{name}"));
             files.insert(name, mime);
         }
+        Ok((fonts, files))
+    }
+
+    pub fn prepare_subtitles(
+        self,
+        session_id: &str,
+        base: &str,
+        fonts: Vec<String>,
+    ) -> (Vec<SubtitleTrack>, PendingSubtitles) {
         let mut tracks = Vec::new();
+        let mut pending = Vec::new();
         for mut s in self.subtitles {
-            let (len, prefix) = inspect(&dir.join(&s.name)).await?;
-            if len > MAX_SUBTITLE_BYTES {
-                return Err(ConnectError::resource_exhausted(
-                    "subtitle exceeds size limit",
-                ));
-            }
             let mime = if s.track.format == "vtt" {
-                if !prefix.starts_with(b"WEBVTT") {
-                    return Err(ConnectError::data_loss("invalid extracted WebVTT"));
-                }
                 "text/vtt; charset=utf-8"
             } else {
                 s.track.font_urls = fonts.clone();
@@ -180,10 +189,53 @@ impl Extraction {
             };
             s.track.track_id = format!("{session_id}:{}", s.index);
             s.track.url = Some(format!("{base}/{}", s.name));
-            files.insert(s.name, mime);
+            pending.push((s.name, s.track.format.clone(), mime));
             tracks.push(s.track);
         }
+        (tracks, PendingSubtitles(pending))
+    }
+
+    #[cfg(test)]
+    pub async fn finish(
+        self,
+        dir: &Path,
+        session_id: &str,
+        base: &str,
+    ) -> Result<(Vec<SubtitleTrack>, Files), ConnectError> {
+        let (fonts, mut files) = self.publish_fonts(dir, base).await?;
+        let (tracks, pending) = self.prepare_subtitles(session_id, base, fonts);
+        files.extend(pending.validate_all(dir).await?);
         Ok((tracks, files))
+    }
+}
+
+/// Extracted subtitle sidecars waiting for FFmpeg to flush final cues.
+#[derive(Default)]
+pub(crate) struct PendingSubtitles(Vec<(String, String, &'static str)>);
+
+impl PendingSubtitles {
+    pub fn pending_files(&self) -> Files {
+        self.0
+            .iter()
+            .map(|(name, _, mime)| (name.clone(), *mime))
+            .collect()
+    }
+
+    pub async fn validate_all(self, dir: &Path) -> Result<Files, ConnectError> {
+        let mut files = Files::new();
+        for (name, format, mime) in self.0 {
+            let (len, prefix) = inspect(&dir.join(&name)).await?;
+            if len > MAX_SUBTITLE_BYTES {
+                return Err(ConnectError::resource_exhausted(
+                    "subtitle exceeds size limit",
+                ));
+            }
+            if format == "vtt" && !prefix.starts_with(b"WEBVTT") {
+                return Err(ConnectError::data_loss("invalid extracted WebVTT"));
+            }
+            files.insert(name, mime);
+        }
+        Ok(files)
     }
 }
 
