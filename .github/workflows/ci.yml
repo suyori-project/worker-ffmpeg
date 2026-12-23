@@ -20,6 +20,8 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v4
+      - name: Enforce static provider-agnosticism gate
+        run: python3 scripts/check_provider_agnostic.py
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Install media test tools

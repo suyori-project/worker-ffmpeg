@@ -1,12 +1,14 @@
-//! Supervise FFmpeg and bound session output, including live HLS segments.
-use crate::{Inner, source::Relay};
+//! Supervise FFmpeg and bound progressive session output across all formats.
 use std::{
     path::Path,
     sync::{Arc, Weak},
     time::Duration,
 };
+
 use suyori_contracts::connectrpc::ConnectError;
-use tokio::{process::Child, time::sleep};
+use tokio::{process::Child, sync::watch, time::sleep};
+
+use crate::{Inner, assets::PendingSubtitles, progressive::OutputState, source::Relay};
 
 pub(crate) struct Running {
     pub child: Child,
@@ -28,10 +30,17 @@ impl Running {
         Ok(status.is_some())
     }
 
-    pub async fn monitor(mut self, owner: Weak<Inner>, id: String) {
+    pub async fn monitor(
+        mut self,
+        owner: Weak<Inner>,
+        id: String,
+        state: watch::Sender<OutputState>,
+        pending_subtitles: PendingSubtitles,
+    ) {
         loop {
-            sleep(Duration::from_millis(200)).await;
+            sleep(Duration::from_millis(100)).await;
             let Some(inner) = owner.upgrade() else {
+                let _ = state.send(OutputState::Failed);
                 return;
             };
             let Some(path) = inner
@@ -41,13 +50,24 @@ impl Running {
                 .get(&id)
                 .map(|s| s.dir.path().to_owned())
             else {
+                let _ = state.send(OutputState::Failed);
                 return;
             };
             match self.finished(&path, inner.config.max_output_bytes).await {
                 Ok(false) => continue,
-                Ok(true) => return,
+                Ok(true) => {
+                    if pending_subtitles.validate_all(&path).await.is_ok() {
+                        let _ = state.send(OutputState::Complete);
+                    } else {
+                        let _ = state.send(OutputState::Failed);
+                        tracing::warn!("ending session with invalid extracted subtitles");
+                        inner.sessions.lock().await.remove(&id);
+                    }
+                    return;
+                }
                 Err(_) => {
-                    tracing::warn!("ending failed HLS session");
+                    let _ = state.send(OutputState::Failed);
+                    tracing::warn!("ending failed progressive transform session");
                     inner.sessions.lock().await.remove(&id);
                     return;
                 }

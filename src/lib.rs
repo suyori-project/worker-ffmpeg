@@ -12,6 +12,7 @@ mod metrics;
 mod plan;
 mod probe;
 mod process;
+mod progressive;
 mod session;
 mod source;
 mod trickplay;
@@ -103,7 +104,17 @@ impl WorkerFfmpegPlugin {
     pub async fn shutdown(&self) {
         self.inner.slots.close();
         self.inner.probes.close();
-        self.inner.sessions.lock().await.clear();
+        let active: Vec<_> = self
+            .inner
+            .sessions
+            .lock()
+            .await
+            .drain()
+            .map(|(_, session)| session)
+            .collect();
+        for session in active {
+            session.close().await;
+        }
     }
 }
 
@@ -216,7 +227,10 @@ impl PlaybackTransformPluginService for WorkerFfmpegPlugin {
                 "transform_session_id required",
             ))
         } else {
-            self.inner.sessions.lock().await.remove(id);
+            let removed = self.inner.sessions.lock().await.remove(id);
+            if let Some(session) = removed {
+                session.close().await;
+            }
             Ok(StopTransformSessionResponse::default())
         };
         self.inner.metrics.stop.observe(result.is_ok());

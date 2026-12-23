@@ -1,0 +1,232 @@
+"""Verify progressive streaming startup, mid-stream decoding, subtitles and teardown."""
+import subprocess
+import time
+from pathlib import Path
+from urllib.parse import urljoin
+
+
+def fixture(path, run, fonts):
+    """Build multi-second media fixtures large enough to throttle cleanly over nginx."""
+    ttf, otf = fonts()
+    fixtures = Path(__file__).parent / "fixtures"
+    # 10s 640x360 H.264 + AAC with 1s keyframes, chapters, ASS + VTT and two fonts.
+    run("ffmpeg", "-nostdin", "-v", "error", "-filter_threads", "1",
+        "-f", "lavfi", "-i", "testsrc2=duration=10:size=640x360:rate=24",
+        "-f", "lavfi", "-i", "sine=frequency=440:duration=10",
+        "-i", str(fixtures / "styled.ass"),
+        "-i", str(fixtures / "caption.vtt"),
+        "-f", "ffmetadata", "-i", str(fixtures / "chapters.ffmetadata"),
+        "-map", "0:v:0", "-map", "1:a:0", "-map", "2:s:0", "-map", "3:s:0",
+        "-map_chapters", "4",
+        "-threads", "2", "-c:v", "libx264", "-preset", "veryfast", "-b:v", "800k",
+        "-pix_fmt", "yuv420p", "-g", "24", "-keyint_min", "24", "-sc_threshold", "0",
+        "-c:a", "aac", "-b:a", "128k",
+        "-c:s", "copy",
+        "-metadata:s:s:0", "language=eng", "-metadata:s:s:0", "title=Styled subtitle",
+        "-disposition:s:0", "forced",
+        "-attach", str(ttf), "-metadata:s:t:0", "mimetype=application/x-truetype-font",
+        "-metadata:s:t:0", "filename=dejavu.ttf",
+        "-attach", str(otf), "-metadata:s:t:1", "mimetype=application/vnd.ms-opentype",
+        "-metadata:s:t:1", "filename=display.otf",
+        str(path / "prog-remux.mkv"))
+    # Same video stream with FLAC audio to exercise progressive AUDIO_TRANSCODE.
+    run("ffmpeg", "-nostdin", "-v", "error", "-i", str(path / "prog-remux.mkv"),
+        "-map", "0:v:0", "-map", "0:a:0", "-map", "0:s", "-map", "0:t", "-map_chapters", "0",
+        "-c", "copy", "-c:a:0", "flac",
+        str(path / "prog-audio.mkv"))
+    # 10-bit HEVC + EAC3 to exercise progressive fMP4 HLS (init.mp4 + seg_*.m4s).
+    run("ffmpeg", "-nostdin", "-v", "error", "-filter_threads", "1",
+        "-i", str(path / "prog-remux.mkv"),
+        "-map", "0:v:0", "-map", "0:a:0", "-map", "0:s", "-map", "0:t", "-map_chapters", "0",
+        "-c", "copy",
+        "-c:v", "libx265", "-preset", "ultrafast", "-b:v", "800k", "-threads:v", "1",
+        "-x265-params", "log-level=error:pools=none:frame-threads=1:keyint=24:min-keyint=24:scenecut=0",
+        "-pix_fmt", "yuv420p10le",
+        "-c:a:0", "eac3", "-b:a:0", "192k",
+        str(path / "prog-hevc.mkv"))
+
+
+def nginx_locations(path, fonts):
+    """Emit throttled nginx locations calibrated to ~5s media transfer after font headers."""
+    ttf, otf = fonts()
+    font_bytes = ttf.stat().st_size + otf.stat().st_size + 16384
+    blocks = []
+    for name in ("prog-remux.mkv", "prog-audio.mkv", "prog-hevc.mkv"):
+        size = (path / name).stat().st_size
+        media_bytes = max(65536, size - font_bytes)
+        rate = max(32768, media_bytes // 5)
+        blocks.append(f"""    location = /throttled-{name} {{
+        if ($http_x_fixture != worker) {{ return 403; }}
+        limit_rate_after {font_bytes};
+        limit_rate {rate};
+        alias /media/{name};
+    }}""")
+    return "\n".join(blocks)
+
+
+def decode_at(file, seek, *, min_hashes=3):
+    frames = subprocess.check_output([
+        "ffmpeg", "-nostdin", "-hide_banner", "-v", "error",
+        "-ss", str(seek), "-i", str(file), "-map", "0:v:0", "-frames:v", str(min_hashes),
+        "-threads", "1", "-f", "framemd5", "-",
+    ], text=True)
+    hashes = {line.split(",")[-1] for line in frames.splitlines() if not line.startswith("#")}
+    assert len(hashes) == min_hashes, f"expected {min_hashes} advancing frames at ss={seek}"
+
+
+def _wait_hls_complete(fetch, url):
+    for _ in range(200):
+        headers, playlist = fetch(url)
+        if b"#EXT-X-ENDLIST" in playlist:
+            return headers, playlist
+        time.sleep(0.05)
+    raise AssertionError("HLS playlist did not finish with #EXT-X-ENDLIST")
+
+
+def check_progressive_mp4(stack, dest, fetch, fonts):
+    """Prove LOSSLESS_REMUX into MP4 starts while FFmpeg is still running and streams to EOF."""
+    result = stack.start("throttled-prog-remux.mkv", container="mp4")
+    assert result["activeMode"] == "DELIVERY_MODE_LOSSLESS_REMUX"
+    url = result["playlistOrStreamUrl"]
+
+    # Immediately confirm FFmpeg is still running (unknown final Content-Length, live 206 /*).
+    head_headers, _ = fetch(url, method="HEAD")
+    assert "Content-Length" not in head_headers, (
+        "expected progressive MP4 startup before full-file completion"
+    )
+    range_headers, prefix = fetch(url, headers={"Range": "bytes=0-32767"}, status=206)
+    assert range_headers["Content-Range"] == "bytes 0-32767/*"
+    assert b"ftyp" in prefix and b"moov" in prefix and b"moof" in prefix
+
+    # Fonts are extracted from the Matroska header and must already be downloadable mid-stream.
+    tracks = {t["format"]: t for t in result["embeddedSubtitles"]}
+    for font_url, font in zip(tracks["ass"]["fontUrls"], fonts()):
+        assert fetch(font_url)[1] == font.read_bytes()
+
+    # Stream the full growing file progressively through EOF.
+    headers, body = fetch(url)
+    assert headers["Content-Type"] == "video/mp4"
+    assert len(body) > len(prefix)
+    out = dest / "prog-remux.mp4"
+    out.write_bytes(body)
+    decode_at(out, 2.5)
+    decode_at(out, 5.5)
+
+    # Once complete, random-access byte ranges and HEAD Content-Length work.
+    assert fetch(url, method="HEAD")[0]["Content-Length"] == str(len(body))
+    cut_headers, cut = fetch(url, headers={"Range": "bytes=100-199"}, status=206)
+    assert cut_headers["Content-Range"] == f"bytes 100-199/{len(body)}"
+    assert cut == body[100:200]
+
+    # ASS sidecar flushes cleanly and renders pixels with the extracted fonts.
+    ass_body = fetch(tracks["ass"]["url"])[1]
+    assert b"Style: Default,DejaVu Sans" in ass_body and b"Styled sample" in ass_body
+    stack.stop(result)
+    print("PASS progressive LOSSLESS_REMUX MP4 (mid-stream startup, live streaming, seeks, fonts, ASS)")
+
+
+def check_progressive_hls_fmp4(stack, dest, fetch):
+    """Prove AUDIO_TRANSCODE of 10-bit HEVC into fMP4 HLS starts while FFmpeg is still running."""
+    req = {
+        "sourceStream": {
+            "streamUrl": "http://media-relay:8080/throttled-prog-hevc.mkv",
+            "requiredHeaders": {"X-Fixture": "worker"},
+            "videoCodec": "hevc", "audioCodec": "eac3", "container": "mkv",
+        },
+        "client": {
+            "platform": "web", "playerEngine": "webgpu",
+            "directContainers": ["hls"], "videoCodecs": ["hevc", "h264"],
+            "audioCodecs": ["aac"], "subtitleFormats": ["ass", "webvtt"],
+            "supportsEmbeddedFonts": True, "supportsChapters": True,
+            "maxBitDepth": 10, "maxHeight": 1080, "maxAudioChannels": 2,
+        },
+        "limits": {
+            "allowLosslessRemux": True, "allowAudioTranscode": True,
+            "allowVideoTranscode": False, "preserveHdrMetadata": True,
+            "preserveAssSubtitles": True,
+        },
+    }
+    result = stack.rpc("StartTransformSession", req)
+    assert result["activeMode"] == "DELIVERY_MODE_AUDIO_TRANSCODE"
+    assert result["outputStream"]["container"] == "hls"
+    assert result["outputStream"]["videoCodec"] == "hevc"
+    assert result["outputStream"]["audioCodec"] == "aac"
+    url = result["playlistOrStreamUrl"]
+
+    # Immediately verify playlist is live (no ENDLIST yet) and init+seg0 already decode!
+    headers, live_playlist = fetch(url)
+    assert headers["Content-Type"] == "application/vnd.apple.mpegurl"
+    assert b"#EXT-X-ENDLIST" not in live_playlist, (
+        "expected progressive fMP4 HLS startup while FFmpeg is still running"
+    )
+    assert b'#EXT-X-MAP:URI="init.mp4"' in live_playlist
+    init_headers, init_bytes = fetch(urljoin(url, "init.mp4"))
+    assert init_headers["Content-Type"] == "video/mp4"
+    seg0_headers, seg0_bytes = fetch(urljoin(url, "seg_00000.m4s"))
+    assert seg0_headers["Content-Type"] == "video/iso.segment"
+    early = dest / "early-hevc.mp4"
+    early.write_bytes(init_bytes + seg0_bytes)
+    decode_at(early, 0.5)
+
+    # Wait for full playlist completion, verify multi-segment seek and ASS sidecar.
+    _, final_playlist = _wait_hls_complete(fetch, url)
+    names = [line for line in final_playlist.decode().splitlines() if not line.startswith("#")]
+    assert len(names) >= 2
+    hls_dir = dest / "hls-fmp4"
+    hls_dir.mkdir(exist_ok=True)
+    (hls_dir / "init.mp4").write_bytes(init_bytes)
+    for name in names:
+        (hls_dir / name).write_bytes(fetch(urljoin(url, name))[1])
+    (hls_dir / "index.m3u8").write_bytes(final_playlist)
+    decode_at(hls_dir / "index.m3u8", 5.5)
+    assert b"Styled sample" in fetch(result["embeddedSubtitles"][0]["url"])[1]
+    stack.stop(result)
+    print("PASS progressive AUDIO_TRANSCODE fMP4 HLS (10-bit HEVC mid-stream decode, multi-segment seek, ASS)")
+
+
+def check_progressive_video_transcode_and_teardown(stack, dest, engine, fetch, fonts):
+    """Prove VIDEO_TRANSCODE HLS starts mid-stream with ASS+fonts, and mid-stream stop cleans up."""
+    result = stack.start("throttled-prog-remux.mkv", container="hls", height=180)
+    assert result["activeMode"] == "DELIVERY_MODE_VIDEO_TRANSCODE"
+    url = result["playlistOrStreamUrl"]
+
+    _, live_playlist = fetch(url)
+    assert b"#EXT-X-ENDLIST" not in live_playlist, (
+        "expected progressive VIDEO_TRANSCODE HLS startup while FFmpeg is still running"
+    )
+    # First TS segment is immediately decodable and fonts are already ready!
+    seg0 = dest / "early-video.ts"
+    seg0.write_bytes(fetch(urljoin(url, "seg_00000.ts"))[1])
+    decode_at(seg0, 0)
+    tracks = {t["format"]: t for t in result["embeddedSubtitles"]}
+    for font_url, font in zip(tracks["ass"]["fontUrls"], fonts()):
+        assert fetch(font_url)[1] == font.read_bytes()
+
+    _, final_playlist = _wait_hls_complete(fetch, url)
+    names = [line for line in final_playlist.decode().splitlines() if not line.startswith("#")]
+    assert len(names) >= 2
+    ts_dir = dest / "hls-ts"
+    ts_dir.mkdir(exist_ok=True)
+    for name in names:
+        (ts_dir / name).write_bytes(fetch(urljoin(url, name))[1])
+    (ts_dir / "index.m3u8").write_bytes(final_playlist)
+    decode_at(ts_dir / "index.m3u8", 5.5)
+    assert b"Styled sample" in fetch(tracks["ass"]["url"])[1]
+    stack.stop(result)
+
+    # Mid-stream cancellation test: stop while FFmpeg is actively processing a throttled MP4.
+    live = stack.start("throttled-prog-audio.mkv", container="mp4")
+    assert live["activeMode"] == "DELIVERY_MODE_AUDIO_TRANSCODE"
+    assert "Content-Length" not in fetch(live["playlistOrStreamUrl"], method="HEAD")[0]
+    stack.stop(live)
+    # Confirm no lingering ffmpeg subprocess inside worker container.
+    procs = engine("exec", stack.worker, "sh", "-c",
+                   'for p in /proc/[0-9]*/comm; do cat "$p" 2>/dev/null || true; done')
+    assert "ffmpeg" not in procs.splitlines(), f"lingering ffmpeg after mid-stream stop: {procs}"
+    print("PASS progressive VIDEO_TRANSCODE HLS with ASS+fonts and clean mid-stream cancellation")
+
+
+def check(stack, dest, engine, fetch, fonts):
+    check_progressive_mp4(stack, dest, fetch, fonts)
+    check_progressive_hls_fmp4(stack, dest, fetch)
+    check_progressive_video_transcode_and_teardown(stack, dest, engine, fetch, fonts)

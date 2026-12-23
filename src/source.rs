@@ -37,7 +37,10 @@ impl Upstream {
                     && url.username().is_empty()
                     && url.password().is_none()
                     && url.fragment().is_none()
-                    && !source.stream_url.chars().any(char::is_control)
+                    && !source
+                        .stream_url
+                        .chars()
+                        .any(|c| c.is_control() || c == '\\')
                     && config.allows(url)
             })
             .ok_or_else(|| ConnectError::invalid_argument("invalid or disallowed media origin"))?;
@@ -58,6 +61,9 @@ impl Upstream {
                     | "expect"
                     | "trailer"
                     | "proxy-authorization"
+                    | "proxy-connection"
+                    | "keep-alive"
+                    | "forwarded"
             ) || headers.contains_key(&key)
             {
                 return Err(ConnectError::invalid_argument(

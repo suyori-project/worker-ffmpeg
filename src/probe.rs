@@ -6,9 +6,17 @@ use serde::Deserialize;
 use suyori_contracts::connectrpc::ConnectError;
 use suyori_contracts::suyori::common::v1::HdrProfile;
 use suyori_contracts::suyori::plugin::v1::{ChapterMark, MediaStreamDescriptor};
-use tokio::{io::AsyncReadExt, process::Command};
+use tokio::{
+    fs::File,
+    io::{AsyncReadExt, AsyncWriteExt},
+    process::Command,
+};
 
-use crate::{WorkerFfmpegConfig, command::input_args};
+use crate::{
+    WorkerFfmpegConfig,
+    command::input_args,
+    progressive::{MAX_PROBE_PREFIX_BYTES, ReadyProbe},
+};
 
 mod metadata;
 
@@ -152,9 +160,103 @@ impl Probe {
                 "-i",
             ])
             .arg(path);
-        let probe = Self::run(command).await?;
-        let video = probe.video()?;
-        if !probe
+        Self::run(command).await?.verify_output_packets()
+    }
+
+    pub(crate) async fn output_ready(
+        cfg: &WorkerFfmpegConfig,
+        target: &ReadyProbe,
+    ) -> Result<Self, ConnectError> {
+        match target {
+            ReadyProbe::File(path) => Self::output(cfg, path).await,
+            ReadyProbe::Concat {
+                first,
+                second,
+                format,
+            } => {
+                let mut bytes = read_bounded(first, MAX_PROBE_PREFIX_BYTES).await?;
+                let remaining = MAX_PROBE_PREFIX_BYTES.saturating_sub(bytes.len() as u64);
+                let tail = read_bounded(second, remaining).await?;
+                bytes.extend_from_slice(&tail);
+                Self::output_bytes(cfg, format, &bytes).await
+            }
+            ReadyProbe::Prefix { path, len, format } => {
+                let bounded = (*len).min(MAX_PROBE_PREFIX_BYTES);
+                let bytes = read_bounded(path, bounded).await?;
+                Self::output_bytes(cfg, format, &bytes).await
+            }
+        }
+    }
+
+    async fn output_bytes(
+        cfg: &WorkerFfmpegConfig,
+        format: &str,
+        data: &[u8],
+    ) -> Result<Self, ConnectError> {
+        let mut command = Command::new(&cfg.ffprobe_bin);
+        command.args([
+            "-v",
+            "error",
+            "-protocol_whitelist",
+            "pipe",
+            "-f",
+            format,
+            "-read_intervals",
+            "%+#256",
+            "-show_entries",
+            &format!("{FIELDS}:packet=stream_index,size"),
+            "-of",
+            "json",
+            "-i",
+            "pipe:0",
+        ]);
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stderr(Stdio::null())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|_| ConnectError::unavailable("cannot start ffprobe"))?;
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| ConnectError::internal("missing probe stdin pipe"))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| ConnectError::internal("missing probe pipe"))?;
+
+        let write_fut = async move {
+            let _ = stdin.write_all(data).await;
+            let _ = stdin.shutdown().await;
+        };
+        let read_fut = async move {
+            let mut bytes = Vec::new();
+            stdout
+                .take(MAX_METADATA_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .await
+                .map_err(|_| ConnectError::unavailable("cannot read media metadata"))?;
+            Ok::<_, ConnectError>(bytes)
+        };
+        let (_, read_res) = tokio::join!(write_fut, read_fut);
+        let bytes = read_res?;
+        if bytes.len() as u64 > MAX_METADATA_BYTES {
+            return Err(ConnectError::resource_exhausted("media metadata too large"));
+        }
+        if !child.wait().await.is_ok_and(|s| s.success()) {
+            return Err(ConnectError::unavailable(
+                "could not read a supported media stream",
+            ));
+        }
+        let probe: Self = serde_json::from_slice(&bytes)
+            .map_err(|_| ConnectError::data_loss("invalid media metadata"))?;
+        probe.verify_output_packets()
+    }
+
+    fn verify_output_packets(self) -> Result<Self, ConnectError> {
+        let video = self.video()?;
+        if !self
             .packets
             .iter()
             .any(|p| p.stream_index == video.index && p.size.parse::<u64>().is_ok_and(|n| n > 0))
@@ -163,7 +265,7 @@ impl Probe {
                 "transform did not emit video packets",
             ));
         }
-        Ok(probe)
+        Ok(self)
     }
 
     async fn run(mut command: Command) -> Result<Self, ConnectError> {
@@ -262,6 +364,18 @@ impl Probe {
             ..Default::default()
         })
     }
+}
+
+async fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>, ConnectError> {
+    let file = File::open(path)
+        .await
+        .map_err(|_| ConnectError::data_loss("missing transform output"))?;
+    let mut bytes = Vec::new();
+    file.take(limit)
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(|_| ConnectError::data_loss("cannot read transform output"))?;
+    Ok(bytes)
 }
 
 #[cfg(test)]

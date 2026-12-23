@@ -6,13 +6,13 @@ An optional transform service for [Suyori](https://github.com/suyori-project). C
 
 Run one worker per scratch directory. Keep the ConnectRPC listener on a trusted internal network. Route **only** `/sessions/` from the browser-facing origin to this listener, preserving the path after any reverse proxy prefix. Do not log these paths. They grant temporary access to the session's media. Keep a session and its stop request on the worker that created it.
 
-Configure `SUYORI_WORKER_ALLOWED_ORIGINS` with the exact trusted HTTP(S) origins the worker may fetch. For example, an internal storage endpoint could use `http://plugin-runner:50051`. Include explicit ports for non-default listeners. Redirects, filesystem inputs and credentials embedded in URL authorities are rejected. A local relay supplies approved request headers to the source without putting them in FFmpeg arguments.
+Configure `SUYORI_MEDIA_RELAY_ORIGIN` with the exact trusted internal HTTP(S) origin of the Suyori `media-relay` service (for example, `http://suyori-media-relay:8090`). Include explicit ports for non-default listeners. Multi-origin CDN allowlists (`SUYORI_WORKER_ALLOWED_ORIGINS`), redirects, filesystem inputs and credentials embedded in URL authorities are rejected. A local loopback relay supplies approved request headers to the relay origin without putting them in FFmpeg arguments.
 
-Use ephemeral, size-limited storage for the scratch directory. A normal stop, shutdown or expiry releases the session and its files. A process restart invalidates all signed URLs. Discard the scratch volume when replacing a failed process. The worker runs as UID and GID 65532 in the image.
+Use ephemeral, size-limited storage for the scratch directory. A normal stop, shutdown or expiry terminates active FFmpeg processes, releases the session and removes its files. A process restart invalidates all signed URLs. Discard the scratch volume when replacing a failed process. The worker runs as UID and GID 65532 in the image.
 
 | Setting | Default | Purpose |
 | --- | --- | --- |
-| `SUYORI_WORKER_ALLOWED_ORIGINS` | Required | Comma-separated upstream origins |
+| `SUYORI_MEDIA_RELAY_ORIGIN` | Required | Single exact internal `media-relay` HTTP(S) origin |
 | `SUYORI_LISTEN_ADDR` | `0.0.0.0:8081` | Internal ConnectRPC and HTTP listener |
 | `SUYORI_WORKER_PUBLIC_BASE_URL` | `http://127.0.0.1:8081` | External address, optionally including a proxy prefix |
 | `SUYORI_WORKER_WORK_DIR` | `$TMPDIR/suyori-worker-ffmpeg` | Absolute scratch path |
@@ -36,15 +36,15 @@ Compare `suyori_worker_slots_in_use` with `suyori_worker_slots` for each `pool`.
 
 ## Playback behavior
 
-The worker probes actual source tracks and checks the output for video packets. It selects the first video and audio tracks. It serves completed MP4, Matroska or WebM files with HTTP range support. Allow time to finish the file and its index when setting the Core plugin timeout.
+The worker probes actual source tracks and verifies non-empty video packets before publishing a session. It selects the first video and audio tracks and delivers progressive output across lossless remux, audio-only transcode and video transcode without waiting for full-file completion.
 
-For MP4 output, advertise `mp4` in `direct_containers` to put the complete index at the start of the file. This lets browsers read the duration and seek ahead while the video downloads. Players that require fragmented MP4 should advertise `fmp4` without `mp4`.
+For MP4 and fMP4 output, the worker emits progressive fragmented MP4 (`moov` + `moof` + `mdat` per keyframe) and streams bytes live while FFmpeg continues writing. Once FFmpeg completes, full HTTP byte-range requests (`206 Partial Content`) and `HEAD` `Content-Length` are served directly.
 
-Clients that support HLS can advertise `hls` for progressive H.264 video transcodes. A playable playlist and first segment must exist before the session is returned.
+For HLS output, the worker uses atomic event playlists with 4-second segments: MPEG-TS segments (`seg_%05d.ts`) for H.264 + AAC and fragmented MP4 segments (`init.mp4` + `seg_%05d.m4s`) for HEVC, AV1, VP9 or alternate audio codecs. The session is returned as soon as the first playable segment and any embedded fonts are written.
 
-For the web client with the `html5-video` engine, the worker prefers compatible WebM or MP4 output. It uses Matroska only for VP9 or AV1 with Opus. Native players can still request Matroska to keep supported embedded tracks.
+For Matroska and WebM output, the session is returned after the first complete cluster is verified and streams progressively while FFmpeg finishes. For the web client with the `html5-video` engine, the worker prefers compatible WebM or MP4 output and uses Matroska only for VP9 or AV1 with Opus. Native and WebGPU players can request Matroska to retain embedded tracks.
 
-`PlanTransform` uses the supplied descriptor. `StartTransformSession` checks the actual video before copying and verifies the result before publishing. A positive `max_bit_depth` requires a known depth within that limit. Zero leaves the limit unspecified. The built-in web player also requires H.264 at 8 bits or less. When copy is unsafe, the worker can encode H.264 only if policy permits it. HDR re-encoding is refused when metadata preservation is required.
+`PlanTransform` uses the supplied descriptor and client capabilities (including supplemental decoders, subtitle renderers and client tone mapping). `StartTransformSession` checks the actual video before copying and verifies the produced first fragment before publishing. A positive `max_bit_depth` requires a known depth within that limit. Zero leaves the limit unspecified. The built-in `html5-video` web player also requires H.264 at 8 bits or less. When copy is unsafe, the worker can encode H.264 only if policy permits it. HDR re-encoding is refused when metadata preservation is required.
 
 ## Inspecting a source and previewing direct playback
 
@@ -60,7 +60,7 @@ Bind the returned `transform_session_id` to the authenticated playback session. 
 
 ## Subtitles, chapters and previews
 
-Set `client.subtitle_formats` to the supported values (`ass`, `ssa`, `webvtt` or `vtt`). The session response includes matching tracks in `embedded_subtitles`. Fetch each track's `url` and load its `font_urls` in the subtitle renderer. A policy requiring ASS preservation rejects non-Matroska output if the player cannot use styled subtitles. A transform with requested sidecars waits for the complete cues before publishing the session, including when the target is HLS.
+Set `client.subtitle_formats` to the supported values (`ass`, `ssa`, `webvtt` or `vtt`) or `client.supported_subtitle_renderers` (`jassub`, `libass`). The session response includes matching tracks in `embedded_subtitles`. Embedded TrueType and OpenType fonts are validated and published immediately on progressive startup; sidecar subtitle downloads wait until FFmpeg flushes and validates all cues (returning HTTP 503 with `Retry-After` if still processing after 20 seconds). A policy requiring ASS preservation rejects non-Matroska output if the player cannot use styled subtitles.
 
 The worker extracts up to 16 subtitle tracks (4 MiB each) and 32 attached TrueType or OpenType fonts (8 MiB each, 32 MiB combined) into the private session directory. Exceeding these limits fails the start. Matroska output can also retain the original embedded tracks.
 
@@ -73,6 +73,7 @@ These assets use the same signed path and lifetime as the video. Stopping the tr
 Run the Rust checks in the project toolchain. The container test also requires Docker, Python 3, FFmpeg with 10-bit x264, libvpx and libass, and Fontconfig with DejaVu Sans and an OpenType font (for example, Debian’s `fonts-freefont-otf`). Set `CONTAINER_ENGINE=podman` for Podman.
 
 ```bash
+python3 scripts/check_provider_agnostic.py
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --locked

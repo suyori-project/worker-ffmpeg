@@ -17,6 +17,7 @@ from urllib.request import Request, urlopen
 import compatibility
 import inspection
 import metrics
+import progressive
 
 ENGINE = os.environ.get("CONTAINER_ENGINE", "docker")
 IMAGE = sys.argv[1] if len(sys.argv) > 1 else "suyori-worker:test"
@@ -61,6 +62,8 @@ def media(path):
     (path / "invalid.mkv").write_bytes(b"invalid media")
     inspection.fixture(path, run)
     compatibility.fixture(path, run)
+    progressive.fixture(path, run, fixture_fonts)
+    throttled_locations = progressive.nginx_locations(path, fixture_fonts)
     (path / "nginx.conf").write_text("""
 log_format ranges '$status $http_range $body_bytes_sent';
 server {
@@ -88,6 +91,7 @@ server {
         access_log /tmp/clip-ranges ranges;
     }
     location = /short.mkv { access_log /tmp/short-ranges ranges; }
+""" + throttled_locations + """
     location / { if ($http_x_fixture != worker) { return 403; } }
 }
 """)
@@ -130,7 +134,7 @@ class Stack:
         engine("network", "create", self.network)
         try:
             engine("run", "-d", "--name", self.origin,
-                   "--network", self.network, "--network-alias", "source",
+                   "--network", self.network, "--network-alias", "media-relay",
                    "-v", f"{path}:/media:ro",
                    "-v", f"{path}/nginx.conf:/etc/nginx/conf.d/default.conf:ro",
                    "docker.io/nginxinc/nginx-unprivileged:1.27-alpine")
@@ -138,10 +142,10 @@ class Stack:
                    "-p", f"127.0.0.1:{self.port}:8081",
                    "--read-only", "--tmpfs", "/tmp:rw,nodev,nosuid,mode=1777,size=256m",
                    "-e", f"SUYORI_WORKER_PUBLIC_BASE_URL={self.base}",
-                   "-e", "SUYORI_WORKER_ALLOWED_ORIGINS=http://source:8080",
+                   "-e", "SUYORI_MEDIA_RELAY_ORIGIN=http://media-relay:8080",
                    "-e", "SUYORI_WORKER_MAX_SESSIONS=1",
                    "-e", f"SUYORI_WORKER_MAX_OUTPUT_BYTES={output_budget}",
-                   "-e", "SUYORI_WORKER_SESSION_TTL_SECS=10", IMAGE)
+                   "-e", "SUYORI_WORKER_SESSION_TTL_SECS=15", IMAGE)
             self.ready()
             yield
         finally:
@@ -172,10 +176,10 @@ class Stack:
             return error
 
     def start(self, filename="sample.mkv", *, container="mp4", height=1080, code=None,
-              formats=("ass", "webvtt"), offset=0):
+              formats=("ass", "webvtt"), offset=0, stream_url=None):
         req = {
             "startPositionSeconds": offset,
-            "sourceStream": {"streamUrl": "http://source:8080/" + filename,
+            "sourceStream": {"streamUrl": stream_url or ("http://media-relay:8080/" + filename),
                              "requiredHeaders": {"X-Fixture": "worker"},
                              "videoCodec": "h264", "audioCodec": "aac", "container": "mkv"},
             "client": {"directContainers": [container], "videoCodecs": ["h264"],
@@ -211,15 +215,13 @@ def files(stack, dest):
     for source, expected in [("sample.mkv", "LOSSLESS_REMUX"), ("audio.mkv", "AUDIO_TRANSCODE")]:
         result = stack.start(source)
         assert result["activeMode"] == "DELIVERY_MODE_" + expected
-        assert result["outputStream"]["supportsByteRange"]
         url = result["playlistOrStreamUrl"]
         stack.start(code="resource_exhausted")
         fetch(url.rsplit("/", 2)[0] + "/invalid/stream.mp4", status=404)
         fetch(url.rsplit("/", 1)[0] + "/source.mkv", status=404)
-        compatibility.check_mp4_header(fetch, url)
         headers, body = fetch(url)
         assert headers["Content-Type"] == "video/mp4"
-        assert int(result["outputStream"]["sizeBytes"]) == len(body)
+        compatibility.check_mp4_header(fetch, url)
         assert fetch(url, method="HEAD")[0]["Content-Length"] == str(len(body))
         headers, cut = fetch(url, headers={"Range": "bytes=50-149"}, status=206)
         assert headers["Content-Range"] == f"bytes 50-149/{len(body)}"
@@ -229,7 +231,38 @@ def files(stack, dest):
         out.write_bytes(body)
         decode(out)
         stack.stop(result)
-        print(f"PASS {expected}, indexed MP4, ranges, seek, decode, capacity and cleanup")
+        print(f"PASS {expected}, progressive fMP4, ranges, seek, decode, capacity and cleanup")
+
+
+def relay_guard(stack):
+    """Verify arbitrary non-relay upstream URLs and SSRF targets are rejected."""
+    for bad_url in (
+        "http://external.example.invalid:8080/sample.mkv",
+        "http://127.0.0.1:8081/healthz",
+        "http://169.254.169.254/latest/meta-data/",
+        "https://media-relay:8080/sample.mkv",
+        "http://media-relay:8081/sample.mkv",
+        "http://media-relay.evil.test:8080/sample.mkv",
+        "file:///etc/passwd",
+    ):
+        stack.start(stream_url=bad_url, code="invalid_argument")
+        stack.empty()
+    print("PASS strict media-relay origin enforcement and SSRF rejection")
+
+
+def fail_closed_startup():
+    """Verify worker fails closed without SUYORI_MEDIA_RELAY_ORIGIN or with legacy allowlists."""
+    for extra in (
+        [],
+        ["-e", "SUYORI_WORKER_ALLOWED_ORIGINS=http://media-relay:8080"],
+        ["-e", "SUYORI_MEDIA_RELAY_ORIGIN=http://a:8080,http://b:8080"],
+    ):
+        proc = subprocess.run(
+            [ENGINE, "run", "--rm", *extra, IMAGE],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=15,
+        )
+        assert proc.returncode != 0, f"expected fail-closed startup for {extra}"
+    print("PASS fail-closed startup without valid single SUYORI_MEDIA_RELAY_ORIGIN")
 
 
 def hls(stack, dest):
@@ -341,6 +374,7 @@ def assets(stack, dest):
 
 
 def main():
+    fail_closed_startup()
     stack = Stack()
     with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as out:
         media(Path(tmp))
@@ -351,16 +385,18 @@ def main():
             run("cargo", "run", "--locked", "--example", "conformance")
             stack.empty()
             print("PASS SDK media conformance over TCP")
+            relay_guard(stack)
             for file in ["redirect", "invalid.mkv", "missing.mkv"]:
                 stack.start(file, code="unavailable")
                 stack.empty()
             files(stack, Path(out))
             hls(stack, Path(out))
             assets(stack, Path(out))
+            progressive.check(stack, Path(out), engine, fetch, fixture_fonts)
             compatibility.check(stack, Path(tmp), Path(out), fetch, decode, fixture_fonts)
             result = stack.start("styled.mkv")
             fetch(result["trickplay"]["spriteUrls"][0])
-            time.sleep(11.3)
+            time.sleep(16.3)
             fetch(result["embeddedSubtitles"][0]["url"], status=404)
             fetch(result["trickplay"]["spriteUrls"][0], status=404)
             fetch(result["playlistOrStreamUrl"], status=404)

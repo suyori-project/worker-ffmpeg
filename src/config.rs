@@ -15,7 +15,7 @@ pub const DEFAULT_MAX_CONCURRENT_SESSIONS: u32 = 4;
 /// Default VA-API device on Linux.
 pub const DEFAULT_VAAPI_DEVICE: &str = "/dev/dri/renderD128";
 /// Target HLS segment duration.
-pub const DEFAULT_HLS_SEGMENT_SECS: u32 = 6;
+pub const DEFAULT_HLS_SEGMENT_SECS: u32 = 4;
 
 /// Invalid operator configuration. Never includes URLs supplied by clients.
 #[derive(Debug, Error)]
@@ -27,7 +27,8 @@ pub enum WorkerFfmpegError {
 
 use WorkerFfmpegError::Config;
 
-/// Runtime settings. Only explicitly trusted upstream origins may serve media.
+/// Runtime settings. Input media is fetched exclusively from the configured
+/// internal media-relay origin.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkerFfmpegConfig {
     /// FFmpeg executable name or absolute path.
@@ -36,8 +37,8 @@ pub struct WorkerFfmpegConfig {
     pub ffprobe_bin: String,
     /// Browser-facing HTTP(S) prefix, including any reverse proxy path.
     pub public_base_url: String,
-    /// Exact allowed upstream origins, including non-default ports.
-    pub allowed_origins: Vec<String>,
+    /// Exact authorized internal media-relay HTTP(S) origin, including any non-default port.
+    pub media_relay_origin: String,
     /// Encoder priority, with `none` permitting software fallback.
     pub hw_accel: Vec<HardwareAccelKind>,
     /// Maximum number of running and ready sessions.
@@ -60,7 +61,7 @@ impl Default for WorkerFfmpegConfig {
             ffmpeg_bin: DEFAULT_FFMPEG_BIN.into(),
             ffprobe_bin: "ffprobe".into(),
             public_base_url: DEFAULT_PUBLIC_BASE_URL.into(),
-            allowed_origins: Vec::new(),
+            media_relay_origin: String::new(),
             hw_accel: vec![HardwareAccelKind::HARDWARE_ACCEL_KIND_NONE],
             max_concurrent_sessions: DEFAULT_MAX_CONCURRENT_SESSIONS,
             vaapi_device: DEFAULT_VAAPI_DEVICE.into(),
@@ -73,7 +74,7 @@ impl Default for WorkerFfmpegConfig {
 }
 
 impl WorkerFfmpegConfig {
-    /// Load deployment settings. The default empty origin list denies all media.
+    /// Load deployment settings. An unset relay origin fails closed at startup.
     pub fn from_env() -> Result<Self, WorkerFfmpegError> {
         let mut config = Self::default();
         for (name, dest) in [
@@ -81,6 +82,7 @@ impl WorkerFfmpegConfig {
             ("FFPROBE_BIN", &mut config.ffprobe_bin),
             ("SUYORI_WORKER_VAAPI_DEVICE", &mut config.vaapi_device),
             ("SUYORI_WORKER_PUBLIC_BASE_URL", &mut config.public_base_url),
+            ("SUYORI_MEDIA_RELAY_ORIGIN", &mut config.media_relay_origin),
         ] {
             if let Ok(value) = env::var(name) {
                 *dest = value.trim().to_owned();
@@ -89,8 +91,11 @@ impl WorkerFfmpegConfig {
         if let Some(dir) = env::var_os("SUYORI_WORKER_WORK_DIR") {
             config.work_dir = dir.into();
         }
-        if let Ok(value) = env::var("SUYORI_WORKER_ALLOWED_ORIGINS") {
-            config.allowed_origins = value.split(',').map(|s| s.trim().to_owned()).collect();
+        if env::var_os("SUYORI_WORKER_ALLOWED_ORIGINS").is_some() {
+            return Err(Config(
+                "remove SUYORI_WORKER_ALLOWED_ORIGINS; configure a single SUYORI_MEDIA_RELAY_ORIGIN"
+                    .into(),
+            ));
         }
         if let Ok(raw) = env::var("SUYORI_WORKER_HW_ACCEL") {
             config.hw_accel = parse_hw_accel_list(&raw)?;
@@ -158,22 +163,31 @@ impl WorkerFfmpegConfig {
             return Err(Config("configure a supported accelerator or none".into()));
         }
         validate_http_base_url(&self.public_base_url)?;
-        if self.allowed_origins.is_empty() {
-            return Err(Config("set SUYORI_WORKER_ALLOWED_ORIGINS".into()));
-        }
-        for raw in &self.allowed_origins {
-            if validate_http_base_url(raw)?.path() != "/" {
-                return Err(Config("allowed origins cannot include paths".into()));
-            }
-        }
+        validate_relay_origin(&self.media_relay_origin)?;
         Ok(())
     }
 
     pub(crate) fn allows(&self, url: &Url) -> bool {
-        self.allowed_origins
-            .iter()
-            .any(|origin| Url::parse(origin).is_ok_and(|u| u.origin() == url.origin()))
+        validate_relay_origin(&self.media_relay_origin)
+            .is_ok_and(|relay| relay.origin() == url.origin())
     }
+}
+
+pub(crate) fn validate_relay_origin(raw: &str) -> Result<Url, WorkerFfmpegError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(Config("set SUYORI_MEDIA_RELAY_ORIGIN".into()));
+    }
+    if trimmed.contains(',') {
+        return Err(Config(
+            "SUYORI_MEDIA_RELAY_ORIGIN must be a single HTTP(S) origin".into(),
+        ));
+    }
+    let parsed = validate_http_base_url(trimmed)?;
+    if parsed.path() != "/" {
+        return Err(Config("media relay origin cannot include paths".into()));
+    }
+    Ok(parsed)
 }
 
 pub(crate) fn validate_http_base_url(raw: &str) -> Result<Url, WorkerFfmpegError> {
