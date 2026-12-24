@@ -4,7 +4,7 @@ use std::{
     path::{Path, PathBuf},
     process::Stdio,
     sync::{Arc, Weak},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use suyori_contracts::{
@@ -97,6 +97,17 @@ impl Settings {
     }
 }
 
+/// Availability state of a lazy transform preview render job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PreviewState {
+    /// Preview sprite and WebVTT index finished rendering.
+    Ready,
+    /// Render job is still running within the wait limit and session lifetime.
+    Pending,
+    /// Render job failed, was cancelled, or the session expired.
+    Failed,
+}
+
 #[derive(Clone)]
 pub(crate) struct Preview {
     requested: Arc<Notify>,
@@ -151,12 +162,28 @@ impl Preview {
         }
     }
 
-    pub async fn ready(mut self) -> bool {
+    pub async fn ready(self, expires: Instant) -> PreviewState {
+        self.ready_within(expires, crate::http::PROGRESSIVE_WAIT_LIMIT)
+            .await
+    }
+
+    async fn ready_within(mut self, expires: Instant, wait_limit: Duration) -> PreviewState {
+        let Some(remaining) = expires.checked_duration_since(Instant::now()) else {
+            return PreviewState::Failed;
+        };
         self.requested.notify_one();
-        matches!(
-            timeout(Duration::from_secs(20), self.completed.wait_for(|ok| *ok)).await,
-            Ok(Ok(_))
-        )
+        let limit = remaining.min(wait_limit);
+        match timeout(limit, self.completed.wait_for(|ok| *ok)).await {
+            Ok(Ok(_)) => PreviewState::Ready,
+            Ok(Err(_)) => PreviewState::Failed,
+            Err(_) => {
+                if Instant::now() >= expires {
+                    PreviewState::Failed
+                } else {
+                    PreviewState::Pending
+                }
+            }
+        }
     }
 }
 
@@ -317,7 +344,7 @@ impl Layout {
         fs::write(dir.join(INDEX), self.cues())
             .await
             .map_err(|_| ConnectError::internal("cannot write preview index"))?;
-        enforce_budget(dir, budget).await
+        enforce_budget(dir, budget).await.map(|_| ())
     }
 }
 
@@ -352,5 +379,67 @@ mod tests {
         );
         assert!(Layout::new(604800.0, Settings::DEFAULT).count <= MAX_TILES);
         assert_eq!(timestamp(3702345), "01:01:42.345");
+    }
+
+    #[tokio::test]
+    async fn preview_ready_distinguishes_pending_ready_failed_and_expired() {
+        let (done, completed) = watch::channel(false);
+        let preview = Preview {
+            requested: Arc::new(Notify::new()),
+            completed,
+        };
+
+        // Still rendering past wait limit before expiry -> Pending (retryable 503).
+        assert_eq!(
+            preview
+                .clone()
+                .ready_within(
+                    Instant::now() + Duration::from_secs(10),
+                    Duration::from_millis(25),
+                )
+                .await,
+            PreviewState::Pending
+        );
+
+        // Session expires before wait limit -> Failed (terminal 404).
+        assert_eq!(
+            preview
+                .clone()
+                .ready_within(
+                    Instant::now() + Duration::from_millis(20),
+                    Duration::from_secs(5),
+                )
+                .await,
+            PreviewState::Failed
+        );
+
+        // Render completes successfully -> Ready (200).
+        done.send(true).unwrap();
+        assert_eq!(
+            preview
+                .ready_within(
+                    Instant::now() + Duration::from_secs(10),
+                    Duration::from_secs(5),
+                )
+                .await,
+            PreviewState::Ready
+        );
+
+        // Render task exits with failure and drops sender -> Failed (404, not 503 forever).
+        let (failed_tx, failed_rx) = watch::channel(false);
+        let failed = Preview {
+            requested: Arc::new(Notify::new()),
+            completed: failed_rx,
+        };
+        drop(failed_tx);
+        assert_eq!(
+            failed
+                .ready_within(
+                    Instant::now() + Duration::from_secs(10),
+                    Duration::from_secs(5),
+                )
+                .await,
+            PreviewState::Failed
+        );
     }
 }

@@ -19,7 +19,7 @@ Use ephemeral, size-limited storage for the scratch directory. A normal stop, sh
 | `SUYORI_WORKER_MAX_SESSIONS` | `4` | Combined transform and preview session limit, plus an independent probe limit of the same size |
 | `SUYORI_WORKER_SESSION_TTL_SECS` | `14400` | Lifetime after startup |
 | `SUYORI_WORKER_STARTUP_TIMEOUT_SECS` | `120` | Time limit to prepare playable output |
-| `SUYORI_WORKER_MAX_OUTPUT_BYTES` | `8589934592` | Monitored per-session output budget |
+| `SUYORI_WORKER_MAX_OUTPUT_BYTES` | `8589934592` | Monitored per-session output budget (8 GiB; warns at startup below 1 GiB) |
 | `SUYORI_WORKER_HW_ACCEL` | `none` | Hardware preference order, e.g. `vaapi,qsv,nvenc,none`. Include `none` to allow software fallback |
 | `SUYORI_WORKER_VAAPI_DEVICE` | `/dev/dri/renderD128` | VA-API and QSV render node |
 | `FFMPEG_BIN`, `FFPROBE_BIN` | `ffmpeg`, `ffprobe` | External media executables |
@@ -60,11 +60,11 @@ Bind the returned `transform_session_id` to the authenticated playback session. 
 
 ## Subtitles, chapters and previews
 
-Set `client.subtitle_formats` to the supported values (`ass`, `ssa`, `webvtt` or `vtt`) or `client.supported_subtitle_renderers` (`jassub`, `libass`). The session response includes matching tracks in `embedded_subtitles`. Embedded TrueType and OpenType fonts are validated and published immediately on progressive startup; sidecar subtitle downloads wait until FFmpeg flushes and validates all cues (returning HTTP 503 with `Retry-After` if still processing after 20 seconds). A policy requiring ASS preservation rejects non-Matroska output if the player cannot use styled subtitles.
+Set `client.subtitle_formats` to the supported values (`ass`, `ssa`, `webvtt` or `vtt`) or `client.supported_subtitle_renderers` (`jassub`, `libass`). The session response includes matching tracks in `embedded_subtitles`. Embedded TrueType and OpenType fonts are validated and published immediately on progressive startup; sidecar subtitle downloads wait until FFmpeg flushes and validates all cues (returning HTTP 503 with `Retry-After: 1` if still processing after 8 seconds). A policy requiring ASS preservation rejects non-Matroska output if the player cannot use styled subtitles.
 
 The worker extracts up to 16 subtitle tracks (4 MiB each) and 32 attached TrueType or OpenType fonts (8 MiB each, 32 MiB combined) into the private session directory. Exceeding these limits fails the start. Matroska output can also retain the original embedded tracks.
 
-For `StartTransformSession`, the `chapters` list uses seconds from the requested start position. For inputs with a known duration of at most seven days, `trickplay` describes a JPEG sheet and a WebVTT index. Request either URL to start rendering. Simultaneous requests share one job. Each cue references a tile relative to the index URL. A request still waiting after 20 seconds receives HTTP 503 with `Retry-After`. The rendering budget is 120 seconds.
+For `StartTransformSession`, the `chapters` list uses seconds from the requested start position. For inputs with a known duration of at most seven days, `trickplay` describes a JPEG sheet and a WebVTT index. Request either URL to start rendering. Simultaneous requests share one job. Each cue references a tile relative to the index URL. A request still waiting after 8 seconds receives HTTP 503 with `Retry-After: 1`. The rendering budget is 120 seconds.
 
 These assets use the same signed path and lifetime as the video. Stopping the transform cancels pending work, revokes all URLs and deletes the session files.
 

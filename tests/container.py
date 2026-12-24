@@ -130,7 +130,7 @@ class Stack:
         self.base = f"http://127.0.0.1:{self.port}"
 
     @contextlib.contextmanager
-    def containers(self, path, *, output_budget=8 << 30):
+    def containers(self, path, *, output_budget=8 << 30, session_ttl=15):
         engine("network", "create", self.network)
         try:
             engine("run", "-d", "--name", self.origin,
@@ -145,7 +145,7 @@ class Stack:
                    "-e", "SUYORI_MEDIA_RELAY_ORIGIN=http://media-relay:8080",
                    "-e", "SUYORI_WORKER_MAX_SESSIONS=1",
                    "-e", f"SUYORI_WORKER_MAX_OUTPUT_BYTES={output_budget}",
-                   "-e", "SUYORI_WORKER_SESSION_TTL_SECS=15", IMAGE)
+                   "-e", f"SUYORI_WORKER_SESSION_TTL_SECS={session_ttl}", IMAGE)
             self.ready()
             yield
         finally:
@@ -410,10 +410,14 @@ def main():
             stack.empty()
             stack.stop(stack.start())
             print("PASS bad input, rejected redirect, expiry, restart and recovery")
+        with stack.containers(Path(tmp), session_ttl=45):
+            progressive.check_retryable_503_and_recovery(stack, Path(out), engine, fetch)
         with stack.containers(Path(tmp), output_budget=1024):
+            logs = engine("logs", stack.worker)
+            assert "SUYORI_WORKER_MAX_OUTPUT_BYTES is below recommended" in logs, logs
             stack.start(code="resource_exhausted")
             stack.empty()
-            print("PASS MP4 output budget and temporary directory cleanup")
+            print("PASS MP4 output budget warning, enforcement and temporary directory cleanup")
             inspection.scratch_failure(stack)
             metrics.output_limit(stack, fetch)
 

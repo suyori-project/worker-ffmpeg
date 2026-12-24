@@ -16,6 +16,16 @@ pub const DEFAULT_MAX_CONCURRENT_SESSIONS: u32 = 4;
 pub const DEFAULT_VAAPI_DEVICE: &str = "/dev/dri/renderD128";
 /// Target HLS segment duration.
 pub const DEFAULT_HLS_SEGMENT_SECS: u32 = 4;
+/// Default per-session output scratch budget (8 GiB).
+pub const DEFAULT_MAX_OUTPUT_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+/// Recommended minimum per-session output budget for full-length episodes (1 GiB).
+///
+/// A 24-minute stream at 4+ Mbps produces >= 700 MiB before muxing overhead or sidecars.
+pub const RECOMMENDED_MIN_OUTPUT_BYTES: u64 = 1024 * 1024 * 1024;
+/// Hard lower bound accepted for `SUYORI_WORKER_MAX_OUTPUT_BYTES` (1 KiB).
+pub const MIN_OUTPUT_BYTES: u64 = 1024;
+/// Hard upper bound accepted for `SUYORI_WORKER_MAX_OUTPUT_BYTES` (1 TiB).
+pub const MAX_OUTPUT_BYTES: u64 = 1 << 40;
 
 /// Invalid operator configuration. Never includes URLs supplied by clients.
 #[derive(Debug, Error)]
@@ -68,7 +78,7 @@ impl Default for WorkerFfmpegConfig {
             work_dir: env::temp_dir().join("suyori-worker-ffmpeg"),
             session_ttl_secs: 14400,
             startup_timeout_secs: 120,
-            max_output_bytes: 8 * 1024 * 1024 * 1024,
+            max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
         }
     }
 }
@@ -149,7 +159,7 @@ impl WorkerFfmpegConfig {
         if !(1..=1024).contains(&self.max_concurrent_sessions)
             || !(1..=604800).contains(&self.session_ttl_secs)
             || !(1..=3600).contains(&self.startup_timeout_secs)
-            || !(1024..=1 << 40).contains(&self.max_output_bytes)
+            || !(MIN_OUTPUT_BYTES..=MAX_OUTPUT_BYTES).contains(&self.max_output_bytes)
         {
             return Err(Config(
                 "session, startup or scratch limits out of range".into(),
@@ -165,6 +175,23 @@ impl WorkerFfmpegConfig {
         validate_http_base_url(&self.public_base_url)?;
         validate_relay_origin(&self.media_relay_origin)?;
         Ok(())
+    }
+
+    /// Returns `true` when `max_output_bytes` is below [`RECOMMENDED_MIN_OUTPUT_BYTES`].
+    pub fn is_output_budget_low(&self) -> bool {
+        self.max_output_bytes < RECOMMENDED_MIN_OUTPUT_BYTES
+    }
+
+    /// Emit a startup warning if `SUYORI_WORKER_MAX_OUTPUT_BYTES` is too low for
+    /// standard full-length episodes (24-min 4+ Mbps streams >= 700 MiB).
+    pub fn warn_if_low_output_budget(&self) {
+        if self.is_output_budget_low() {
+            tracing::warn!(
+                max_output_bytes = self.max_output_bytes,
+                recommended_min_bytes = RECOMMENDED_MIN_OUTPUT_BYTES,
+                "SUYORI_WORKER_MAX_OUTPUT_BYTES is below recommended 1 GiB minimum; full-length episodes (>= 700 MiB) may terminate prematurely"
+            );
+        }
     }
 
     pub(crate) fn allows(&self, url: &Url) -> bool {
@@ -234,4 +261,51 @@ pub fn parse_hw_accel_list(raw: &str) -> Result<Vec<HardwareAccelKind>, WorkerFf
         ));
     }
     Ok(parsed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn valid_config() -> WorkerFfmpegConfig {
+        WorkerFfmpegConfig {
+            media_relay_origin: "http://media-relay:8080".into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn default_output_budget_supports_multi_gib_episodes() {
+        let cfg = valid_config();
+        assert_eq!(cfg.max_output_bytes, 8 * 1024 * 1024 * 1024);
+        assert_eq!(RECOMMENDED_MIN_OUTPUT_BYTES, 1024 * 1024 * 1024);
+        assert!(!cfg.is_output_budget_low());
+        assert!(cfg.validate().is_ok());
+
+        let low = WorkerFfmpegConfig {
+            max_output_bytes: 512 * 1024 * 1024,
+            ..valid_config()
+        };
+        assert!(low.is_output_budget_low());
+        assert!(low.validate().is_ok());
+
+        let min_ok = WorkerFfmpegConfig {
+            max_output_bytes: MIN_OUTPUT_BYTES,
+            ..valid_config()
+        };
+        assert!(min_ok.is_output_budget_low());
+        assert!(min_ok.validate().is_ok());
+
+        let too_low = WorkerFfmpegConfig {
+            max_output_bytes: MIN_OUTPUT_BYTES - 1,
+            ..valid_config()
+        };
+        assert!(too_low.validate().is_err());
+
+        let too_high = WorkerFfmpegConfig {
+            max_output_bytes: MAX_OUTPUT_BYTES + 1,
+            ..valid_config()
+        };
+        assert!(too_high.validate().is_err());
+    }
 }
