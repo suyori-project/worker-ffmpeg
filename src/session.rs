@@ -261,73 +261,112 @@ impl WorkerFfmpegPlugin {
             child,
             relay: Arc::new(relay),
         };
-        let mut running = true;
-        let mut ready_probe: Option<ReadyProbe> = None;
-        loop {
-            if process.finished(dir.path(), cfg.max_output_bytes).await? {
-                running = false;
-                break;
-            }
-            if extraction.fonts_ready(dir.path()).await
-                && let Some(target) = progressive::first_playable(format, dir.path()).await
-            {
-                ready_probe = Some(target);
-                break;
-            }
-            sleep(Duration::from_millis(50)).await;
-        }
-
-        let path = dir.path().join(format.filename());
-        let file = tokio::fs::metadata(&path)
-            .await
-            .map_err(|_| ConnectError::data_loss("no output produced"))?;
-        let produced = match &ready_probe {
-            Some(target) => Probe::output_ready(cfg, target).await?,
-            None => match format {
-                OutputFormat::Hls => Probe::output(cfg, &dir.path().join("seg_00000.ts")).await?,
-                OutputFormat::HlsFmp4 => {
-                    Probe::output_ready(
-                        cfg,
-                        &ReadyProbe::Concat {
-                            first: dir.path().join("init.mp4"),
-                            second: dir.path().join("seg_00000.m4s"),
-                            format: "mp4",
-                        },
-                    )
-                    .await?
+        let startup = async {
+            let mut running = true;
+            let mut ready_probe: Option<ReadyProbe> = None;
+            loop {
+                if process.finished(dir.path(), cfg.max_output_bytes).await? {
+                    running = false;
+                    break;
                 }
-                _ => Probe::output(cfg, &path).await?,
-            },
-        };
-        let mut output = produced.describe()?;
-        if !accepts_depth(&client, &output.video_codec, produced.video()?.bit_depth()) {
-            return Err(ConnectError::failed_precondition(
-                "cannot verify output within the client bit-depth limit",
-            ));
-        }
-        if plan.planned_mode != DeliveryMode::DELIVERY_MODE_VIDEO_TRANSCODE
-            && limits.preserve_hdr_metadata
-            && media.hdr_profile != output.hdr_profile
-        {
-            return Err(ConnectError::failed_precondition(
-                "HDR preservation could not be verified",
-            ));
-        }
+                if extraction.fonts_ready(dir.path()).await
+                    && let Some(target) = progressive::first_playable(format, dir.path()).await
+                {
+                    ready_probe = Some(target);
+                    break;
+                }
+                sleep(Duration::from_millis(50)).await;
+            }
 
-        let id = Uuid::now_v7().to_string();
-        let base = self.session_url(&id)?;
-        let url = format!("{base}/{}", format.filename());
-        let (fonts, mut files) = extraction.publish_fonts(dir.path(), &base).await?;
-        let (embedded_subtitles, pending_subtitles) =
-            extraction.prepare_subtitles(&id, &base, fonts);
-        let (state_tx, output_state, pending_files, monitor_subtitles) = if running {
-            let (tx, rx) = watch::channel(OutputState::Writing);
-            let pending_map = pending_subtitles.pending_files();
-            (Some(tx), rx, pending_map, Some(pending_subtitles))
-        } else {
-            files.extend(pending_subtitles.validate_all(dir.path()).await?);
-            let (_, rx) = watch::channel(OutputState::Complete);
-            (None, rx, Files::new(), None)
+            let path = dir.path().join(format.filename());
+            let file = tokio::fs::metadata(&path)
+                .await
+                .map_err(|_| ConnectError::data_loss("no output produced"))?;
+            let produced = match &ready_probe {
+                Some(target) => Probe::output_ready(cfg, target).await?,
+                None => match format {
+                    OutputFormat::Hls => {
+                        Probe::output(cfg, &dir.path().join("seg_00000.ts")).await?
+                    }
+                    OutputFormat::HlsFmp4 => {
+                        Probe::output_ready(
+                            cfg,
+                            &ReadyProbe::Concat {
+                                first: dir.path().join("init.mp4"),
+                                second: dir.path().join("seg_00000.m4s"),
+                                format: "mp4",
+                            },
+                        )
+                        .await?
+                    }
+                    _ => Probe::output(cfg, &path).await?,
+                },
+            };
+            let output = produced.describe()?;
+            if !accepts_depth(&client, &output.video_codec, produced.video()?.bit_depth()) {
+                return Err(ConnectError::failed_precondition(
+                    "cannot verify output within the client bit-depth limit",
+                ));
+            }
+            if plan.planned_mode != DeliveryMode::DELIVERY_MODE_VIDEO_TRANSCODE
+                && limits.preserve_hdr_metadata
+                && media.hdr_profile != output.hdr_profile
+            {
+                return Err(ConnectError::failed_precondition(
+                    "HDR preservation could not be verified",
+                ));
+            }
+
+            let id = Uuid::now_v7().to_string();
+            let base = self.session_url(&id)?;
+            let url = format!("{base}/{}", format.filename());
+            let (fonts, mut files) = extraction.publish_fonts(dir.path(), &base).await?;
+            let (embedded_subtitles, pending_subtitles) =
+                extraction.prepare_subtitles(&id, &base, fonts);
+            let (state_tx, output_state, pending_files, monitor_subtitles) = if running {
+                let (tx, rx) = watch::channel(OutputState::Writing);
+                let pending_map = pending_subtitles.pending_files();
+                (Some(tx), rx, pending_map, Some(pending_subtitles))
+            } else {
+                files.extend(pending_subtitles.validate_all(dir.path()).await?);
+                let (_, rx) = watch::channel(OutputState::Complete);
+                (None, rx, Files::new(), None)
+            };
+            Ok((
+                running,
+                file,
+                output,
+                id,
+                base,
+                url,
+                files,
+                embedded_subtitles,
+                state_tx,
+                output_state,
+                pending_files,
+                monitor_subtitles,
+            ))
+        }
+        .await;
+        let (
+            running,
+            file,
+            mut output,
+            id,
+            base,
+            url,
+            files,
+            embedded_subtitles,
+            state_tx,
+            output_state,
+            pending_files,
+            monitor_subtitles,
+        ) = match startup {
+            Ok(ready) => ready,
+            Err(err) => {
+                process.terminate().await;
+                return Err(err);
+            }
         };
         let chapters = input.chapters(req.start_position_seconds);
         let lifetime = Duration::from_secs(cfg.session_ttl_secs);

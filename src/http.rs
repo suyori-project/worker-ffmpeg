@@ -24,7 +24,11 @@ use tower_http::{
 };
 use tower_service::Service;
 
-use crate::{WorkerFfmpegPlugin, progressive::OutputState, trickplay::Preview};
+use crate::{
+    WorkerFfmpegPlugin,
+    progressive::OutputState,
+    trickplay::{Preview, PreviewState},
+};
 
 type Signature = Hmac<Sha256>;
 
@@ -128,12 +132,11 @@ async fn serve_asset(
         .await
         .ok_or(StatusCode::NOT_FOUND)?;
     match kind {
-        AssetKind::Preview(render) => {
-            if !render.ready().await {
-                return Ok(retry_later());
-            }
-            serve_static(path, mime, expires, request).await
-        }
+        AssetKind::Preview(render) => match render.ready(expires).await {
+            PreviewState::Ready => serve_static(path, mime, expires, request).await,
+            PreviewState::Pending => Ok(retry_later()),
+            PreviewState::Failed => Err(StatusCode::NOT_FOUND),
+        },
         AssetKind::PendingSubtitle(mut state) => {
             match wait_for_completion_within(&mut state, expires, PROGRESSIVE_WAIT_LIMIT).await {
                 WaitOutcome::Ready(OutputState::Complete) => {
