@@ -47,7 +47,7 @@ def fixture(path, run, fonts):
 
 
 def nginx_locations(path, fonts):
-    """Emit throttled nginx locations calibrated to ~5s media transfer after font headers."""
+    """Emit throttled nginx locations calibrated to ~5s and ~13s media transfers after font headers."""
     ttf, otf = fonts()
     font_bytes = ttf.stat().st_size + otf.stat().st_size + 16384
     blocks = []
@@ -60,6 +60,17 @@ def nginx_locations(path, fonts):
         limit_rate_after {font_bytes};
         limit_rate {rate};
         alias /media/{name};
+    }}""")
+    # Slow transfer (~13s after headers) so waiting range and subtitle requests reliably
+    # cross the 8s PROGRESSIVE_WAIT_LIMIT and receive retryable 503 + Retry-After: 1.
+    remux_size = (path / "prog-remux.mkv").stat().st_size
+    remux_media = max(65536, remux_size - font_bytes)
+    slow_rate = max(16384, remux_media // 13)
+    blocks.append(f"""    location = /retry-prog-remux.mkv {{
+        if ($http_x_fixture != worker) {{ return 403; }}
+        limit_rate_after {font_bytes};
+        limit_rate {slow_rate};
+        alias /media/prog-remux.mkv;
     }}""")
     return "\n".join(blocks)
 
@@ -224,6 +235,86 @@ def check_progressive_video_transcode_and_teardown(stack, dest, engine, fetch, f
                    'for p in /proc/[0-9]*/comm; do cat "$p" 2>/dev/null || true; done')
     assert "ffmpeg" not in procs.splitlines(), f"lingering ffmpeg after mid-stream stop: {procs}"
     print("PASS progressive VIDEO_TRANSCODE HLS with ASS+fonts and clean mid-stream cancellation")
+
+
+def check_retryable_503_and_recovery(stack, dest, engine, fetch):
+    """Verify waiting range/subtitle requests return 503 + Retry-After: 1 at ~8s and recover."""
+    from concurrent.futures import ThreadPoolExecutor
+    from urllib.error import HTTPError
+    from urllib.request import Request, urlopen
+
+    def raw_fetch(url, headers=None):
+        started = time.monotonic()
+        req = Request(url, headers=headers or {}, method="GET")
+        try:
+            resp = urlopen(req, timeout=20)
+        except HTTPError as err:
+            resp = err
+        with resp:
+            return resp.status, resp.headers, resp.read(), time.monotonic() - started
+
+    expected_mp4 = (dest / "prog-remux.mp4").read_bytes()
+    expected_len = len(expected_mp4)
+    assert expected_len > 131072
+    near_end = expected_len - 256
+    near_start = near_end - 127
+
+    result = stack.start("retry-prog-remux.mkv", container="mp4")
+    assert result["activeMode"] == "DELIVERY_MODE_LOSSLESS_REMUX"
+    url = result["playlistOrStreamUrl"]
+    tracks = {t["format"]: t for t in result["embeddedSubtitles"]}
+    ass_url = tracks["ass"]["url"]
+
+    probes = [
+        ("subtitle", ass_url, {}, 200),
+        ("bounded-range", url, {"Range": f"bytes={near_start}-{near_end}"}, 206),
+        ("open-range", url, {"Range": "bytes=65536-"}, 206),
+    ]
+    with ThreadPoolExecutor(max_workers=len(probes)) as pool:
+        first_wave = list(pool.map(lambda p: raw_fetch(p[1], p[2]), probes))
+
+    for (label, _, _, _), (status, headers, body, elapsed) in zip(probes, first_wave):
+        assert status == 503, f"{label}: expected 503, got {status} after {elapsed:.2f}s"
+        assert headers.get("Retry-After") == "1", f"{label}: expected Retry-After: 1"
+        assert headers.get("Cache-Control") == "no-store", f"{label}: expected Cache-Control: no-store"
+        assert body == b"", f"{label}: expected empty 503 body"
+        assert 7.5 <= elapsed < 12.0, f"{label}: expected ~8s wait limit, got {elapsed:.2f}s"
+
+    # Retry respecting Retry-After: 1 until all three requests complete cleanly.
+    for label, target, req_headers, want_status in probes:
+        deadline = time.monotonic() + 25.0
+        while True:
+            status, headers, body, _ = raw_fetch(target, req_headers)
+            if status == 503:
+                assert headers.get("Retry-After") == "1"
+                assert headers.get("Cache-Control") == "no-store"
+                assert body == b""
+                assert time.monotonic() < deadline, f"{label}: stayed 503 past recovery deadline"
+                time.sleep(1.0)
+                continue
+            assert status == want_status, f"{label}: expected {want_status}, got {status}"
+            if label == "subtitle":
+                assert b"Style: Default,DejaVu Sans" in body and b"Styled sample" in body
+            elif label == "bounded-range":
+                assert headers["Content-Range"].startswith(f"bytes {near_start}-{near_end}/")
+                assert body == expected_mp4[near_start:near_end + 1]
+            elif label == "open-range":
+                assert headers["Content-Range"].startswith("bytes 65536-")
+                assert len(body) > 65536
+            break
+
+    # Verify full stream remains intact and decodable without output-budget kill.
+    _, full = fetch(url)
+    out = dest / "retry-prog-remux.mp4"
+    out.write_bytes(full)
+    decode_at(out, 2.5)
+    decode_at(out, 5.5)
+
+    stack.stop(result)
+    procs = engine("exec", stack.worker, "sh", "-c",
+                   'for p in /proc/[0-9]*/comm; do cat "$p" 2>/dev/null || true; done')
+    assert "ffmpeg" not in procs.splitlines(), f"lingering ffmpeg after stop: {procs}"
+    print("PASS retryable 503 + Retry-After: 1 at ~8s for seek ranges and pending ASS subtitle")
 
 
 def check(stack, dest, engine, fetch, fonts):

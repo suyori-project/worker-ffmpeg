@@ -67,6 +67,7 @@ impl WorkerFfmpegPlugin {
     /// Validate operator settings, then create a process-local signing key.
     pub fn try_new(config: WorkerFfmpegConfig) -> Result<Self, WorkerFfmpegError> {
         config.validate()?;
+        config.warn_if_low_output_budget();
         let slots = Arc::new(Semaphore::new(config.max_concurrent_sessions as usize));
         Ok(Self {
             inner: Arc::new(Inner {

@@ -12,7 +12,7 @@ use suyori_contracts::suyori::plugin::v1::{
 };
 use tempfile::TempDir;
 use tokio::process::Command;
-use tokio::sync::{OwnedSemaphorePermit, watch};
+use tokio::sync::{OwnedSemaphorePermit, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 use uuid::Uuid;
@@ -36,6 +36,8 @@ pub(crate) struct Session {
     _permit: OwnedSemaphorePermit,
     format: Option<OutputFormat>,
     pub output_state: watch::Receiver<OutputState>,
+    stop_tx: Option<oneshot::Sender<()>>,
+    monitor: Option<JoinHandle<()>>,
     tasks: Vec<JoinHandle<()>>,
     files: Files,
     pending_subtitles: Files,
@@ -47,14 +49,26 @@ impl Drop for Session {
         for task in &self.tasks {
             task.abort();
         }
+        if let Some(monitor) = &self.monitor {
+            monitor.abort();
+        }
     }
 }
 
 impl Session {
     pub(crate) async fn close(mut self) {
+        if let Some(stop_tx) = self.stop_tx.take() {
+            let _ = stop_tx.send(());
+        }
         for task in self.tasks.drain(..) {
             task.abort();
             let _ = task.await;
+        }
+        if let Some(mut monitor) = self.monitor.take()
+            && timeout(Duration::from_secs(5), &mut monitor).await.is_err()
+        {
+            monitor.abort();
+            let _ = monitor.await;
         }
         drop(self);
     }
@@ -72,6 +86,8 @@ impl Session {
             _permit: permit,
             format: None,
             output_state,
+            stop_tx: None,
+            monitor: None,
             tasks: vec![],
             files,
             pending_subtitles: Files::new(),
@@ -338,6 +354,8 @@ impl WorkerFfmpegPlugin {
             _permit: permit,
             format: Some(format),
             output_state,
+            stop_tx: None,
+            monitor: None,
             tasks: vec![],
             files,
             pending_subtitles: pending_files,
@@ -362,11 +380,14 @@ impl WorkerFfmpegPlugin {
             sheet
         });
         if let (Some(tx), Some(subs)) = (state_tx, monitor_subtitles) {
-            session.tasks.push(tokio::spawn(process.monitor(
+            let (stop_tx, stop_rx) = oneshot::channel();
+            session.stop_tx = Some(stop_tx);
+            session.monitor = Some(tokio::spawn(process.monitor(
                 Arc::downgrade(&self.inner),
                 id.clone(),
                 tx,
                 subs,
+                stop_rx,
             )));
         }
         self.publish(id.clone(), session).await?;

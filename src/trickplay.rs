@@ -154,7 +154,11 @@ impl Preview {
     pub async fn ready(mut self) -> bool {
         self.requested.notify_one();
         matches!(
-            timeout(Duration::from_secs(20), self.completed.wait_for(|ok| *ok)).await,
+            timeout(
+                crate::http::PROGRESSIVE_WAIT_LIMIT,
+                self.completed.wait_for(|ok| *ok),
+            )
+            .await,
             Ok(Ok(_))
         )
     }
@@ -317,7 +321,7 @@ impl Layout {
         fs::write(dir.join(INDEX), self.cues())
             .await
             .map_err(|_| ConnectError::internal("cannot write preview index"))?;
-        enforce_budget(dir, budget).await
+        enforce_budget(dir, budget).await.map(|_| ())
     }
 }
 
