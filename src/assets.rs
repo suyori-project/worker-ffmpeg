@@ -7,15 +7,12 @@ use suyori_contracts::suyori::{common::v1::ClientCapabilities, plugin::v1::Subti
 use tokio::{fs, io::AsyncReadExt};
 
 use crate::{
-    OutputFormat, PLUGIN_ID,
+    FontBudget, MIN_FONT_BYTES, OutputFormat, PLUGIN_ID,
     plan::client_supports_ass,
     probe::{Probe, Stream},
 };
 
 const MAX_TRACKS: usize = 16;
-const MAX_FONTS: usize = 32;
-const MAX_FONT_BYTES: u64 = 8 << 20;
-const MAX_FONT_TOTAL: u64 = 32 << 20;
 const MAX_SUBTITLE_BYTES: u64 = 4 << 20;
 
 pub(crate) type Files = HashMap<String, &'static str>;
@@ -24,6 +21,7 @@ pub(crate) type Files = HashMap<String, &'static str>;
 pub(crate) struct Extraction {
     subtitles: Vec<Subtitle>,
     fonts: Vec<(usize, u64)>,
+    degraded_fonts: u64,
 }
 
 struct Subtitle {
@@ -38,6 +36,7 @@ impl Extraction {
         client: &ClientCapabilities,
         format: OutputFormat,
         preserve_ass: bool,
+        budget: &FontBudget,
     ) -> Result<Self, ConnectError> {
         let mut plan = Self::default();
         let supports = |fmt: &str| {
@@ -85,20 +84,68 @@ impl Extraction {
         }
         if styled {
             let mut total = 0u64;
+            let mut dropped_fonts = 0u64;
+            let mut dropped_bytes = 0u64;
+            let mut seen_fonts = 0usize;
             for s in probe.streams.iter().filter(|s| is_font(s)) {
-                total = total.saturating_add(s.extradata_size);
-                if !(12..=MAX_FONT_BYTES).contains(&s.extradata_size)
-                    || total > MAX_FONT_TOTAL
-                    || plan.fonts.len() >= MAX_FONTS
-                {
-                    return Err(ConnectError::resource_exhausted(
-                        "font attachment budget exceeded",
-                    ));
+                seen_fonts += 1;
+                if s.extradata_size < MIN_FONT_BYTES {
+                    return Err(ConnectError::data_loss(format!(
+                        "malformed font attachment: declared size {} bytes below minimum header length ({MIN_FONT_BYTES} bytes)",
+                        s.extradata_size
+                    )));
                 }
+                let candidate_total = total.saturating_add(s.extradata_size);
+                let violation = if s.extradata_size > budget.max_font_bytes {
+                    Some(format!(
+                        "single font {} bytes exceeds limit {} bytes",
+                        s.extradata_size, budget.max_font_bytes
+                    ))
+                } else if plan.fonts.len() >= budget.max_fonts {
+                    Some(format!(
+                        "font attachment count {seen_fonts} exceeds limit {}",
+                        budget.max_fonts
+                    ))
+                } else if candidate_total > budget.max_font_total_bytes {
+                    Some(format!(
+                        "total font bytes {candidate_total} exceeds limit {}",
+                        budget.max_font_total_bytes
+                    ))
+                } else {
+                    None
+                };
+                if let Some(detail) = violation {
+                    if preserve_ass {
+                        return Err(ConnectError::resource_exhausted(format!(
+                            "font budget exceeded: {detail} (preserve_ass_subtitles forbids font degradation)"
+                        )));
+                    }
+                    dropped_fonts += 1;
+                    dropped_bytes = dropped_bytes.saturating_add(s.extradata_size);
+                    continue;
+                }
+                total = candidate_total;
                 plan.fonts.push((s.index, s.extradata_size));
+            }
+            if dropped_fonts > 0 {
+                plan.degraded_fonts = dropped_fonts;
+                tracing::warn!(
+                    retained_fonts = plan.fonts.len(),
+                    dropped_fonts,
+                    retained_font_bytes = total,
+                    dropped_font_bytes = dropped_bytes,
+                    max_fonts = budget.max_fonts,
+                    max_font_bytes = budget.max_font_bytes,
+                    max_font_total_bytes = budget.max_font_total_bytes,
+                    "embedded font budget exceeded; retained fonts within budget under graceful degradation"
+                );
             }
         }
         Ok(plan)
+    }
+
+    pub fn degraded_fonts(&self) -> u64 {
+        self.degraded_fonts
     }
 
     pub async fn fonts_ready(&self, dir: &Path) -> bool {
@@ -155,12 +202,18 @@ impl Extraction {
             let path = dir.join(format!("font-{index}.bin"));
             let (len, prefix) = inspect(&path).await?;
             if len != size {
-                return Err(ConnectError::data_loss("truncated font attachment"));
+                return Err(ConnectError::data_loss(
+                    "malformed font attachment: truncated extraction",
+                ));
             }
             let (ext, mime) = match &prefix[..4] {
                 b"OTTO" => ("otf", "font/otf"),
                 b"\x00\x01\x00\x00" | b"true" => ("ttf", "font/ttf"),
-                _ => return Err(ConnectError::data_loss("unsupported font attachment")),
+                _ => {
+                    return Err(ConnectError::data_loss(
+                        "malformed font attachment: unsupported signature",
+                    ));
+                }
             };
             let name = format!("font-{index}.{ext}");
             fs::rename(&path, dir.join(&name))
@@ -264,28 +317,110 @@ async fn inspect(path: &Path) -> Result<(u64, [u8; 6]), ConnectError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{DEFAULT_MAX_FONT_BYTES, DEFAULT_MAX_FONT_TOTAL_BYTES, DEFAULT_MAX_FONTS};
     use serde_json::{Value, json};
     use suyori_contracts::connectrpc::ErrorCode;
 
-    fn plan(streams: Vec<Value>) -> Result<Extraction, ConnectError> {
+    fn default_budget() -> FontBudget {
+        FontBudget {
+            max_fonts: DEFAULT_MAX_FONTS,
+            max_font_bytes: DEFAULT_MAX_FONT_BYTES,
+            max_font_total_bytes: DEFAULT_MAX_FONT_TOTAL_BYTES,
+        }
+    }
+
+    fn plan_with(
+        streams: Vec<Value>,
+        preserve_ass: bool,
+        budget: FontBudget,
+    ) -> Result<Extraction, ConnectError> {
         let probe = serde_json::from_value(json!({"streams":streams})).unwrap();
         let client = ClientCapabilities {
             subtitle_formats: vec!["ass".into()],
             ..Default::default()
         };
-        Extraction::plan(&probe, &client, OutputFormat::Mp4, true)
+        Extraction::plan(&probe, &client, OutputFormat::Mp4, preserve_ass, &budget)
     }
 
     #[test]
-    fn refuses_oversized_attachments_and_excessive_streams_before_spawning() {
+    fn default_budget_handles_styled_anime_mkv_above_legacy_cliffs() {
+        let mut streams = vec![json!({"index": 0, "codec_type": "subtitle", "codec_name": "ass"})];
+        for i in 1..=48 {
+            streams.push(json!({
+                "index": i,
+                "codec_type": "attachment",
+                "codec_name": "ttf",
+                "extradata_size": 1024 * 1024
+            }));
+        }
+        let extraction = plan_with(streams, true, default_budget()).unwrap();
+        assert_eq!(extraction.fonts.len(), 48);
+        assert_eq!(extraction.degraded_fonts(), 0);
+    }
+
+    #[test]
+    fn refuses_oversized_attachments_and_excessive_streams_when_strict() {
         let track = json!({"index":2,"codec_type":"subtitle","codec_name":"ass"});
-        let font = json!({"index":3,"codec_type":"attachment","codec_name":"ttf","extradata_size":MAX_FONT_BYTES+1});
+        let font = json!({
+            "index":3,
+            "codec_type":"attachment",
+            "codec_name":"ttf",
+            "extradata_size": DEFAULT_MAX_FONT_BYTES + 1
+        });
         for streams in [vec![track.clone(), font], vec![track; MAX_TRACKS + 1]] {
             assert_eq!(
-                plan(streams).err().unwrap().code,
+                plan_with(streams, true, default_budget())
+                    .err()
+                    .unwrap()
+                    .code,
                 ErrorCode::ResourceExhausted
             );
         }
+    }
+
+    #[test]
+    fn degrades_over_budget_fonts_when_policy_permits_and_retains_smaller_later_fonts() {
+        let budget = FontBudget {
+            max_fonts: 2,
+            max_font_bytes: 1000,
+            max_font_total_bytes: 1500,
+        };
+        let streams = vec![
+            json!({"index": 1, "codec_type": "subtitle", "codec_name": "ass"}),
+            json!({"index": 2, "codec_type": "attachment", "codec_name": "ttf", "extradata_size": 800}),
+            json!({"index": 3, "codec_type": "attachment", "codec_name": "ttf", "extradata_size": 1200}),
+            json!({"index": 4, "codec_type": "attachment", "codec_name": "otf", "extradata_size": 600}),
+            json!({"index": 5, "codec_type": "attachment", "codec_name": "otf", "extradata_size": 200}),
+        ];
+        // Strict policy rejects.
+        let strict = plan_with(streams.clone(), true, budget).err().unwrap();
+        assert_eq!(strict.code, ErrorCode::ResourceExhausted);
+        assert!(
+            strict
+                .message
+                .unwrap_or_default()
+                .contains("font budget exceeded")
+        );
+
+        // Permissive policy retains index 2 (800B) and index 4 (600B), skips oversized index 3 and count-excess index 5.
+        let degraded = plan_with(streams, false, budget).unwrap();
+        assert_eq!(degraded.fonts, vec![(2, 800), (4, 600)]);
+        assert_eq!(degraded.degraded_fonts(), 2);
+    }
+
+    #[test]
+    fn malformed_attachment_size_is_rejected_even_when_degradation_allowed() {
+        let streams = vec![
+            json!({"index": 1, "codec_type": "subtitle", "codec_name": "ass"}),
+            json!({"index": 2, "codec_type": "attachment", "codec_name": "ttf", "extradata_size": 4}),
+        ];
+        assert_eq!(
+            plan_with(streams, false, default_budget())
+                .err()
+                .unwrap()
+                .code,
+            ErrorCode::DataLoss
+        );
     }
 
     #[tokio::test]
@@ -293,7 +428,7 @@ mod tests {
         let track = json!({"index":2,"codec_type":"subtitle","codec_name":"ass"});
         let font =
             json!({"index":3,"codec_type":"attachment","codec_name":"otf","extradata_size":12});
-        let extraction = plan(vec![track, font]).unwrap();
+        let extraction = plan_with(vec![track, font], false, default_budget()).unwrap();
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("font-3.bin"), b"not a font!!")
             .await

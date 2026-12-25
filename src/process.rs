@@ -12,7 +12,10 @@ use tokio::{
     time::sleep,
 };
 
-use crate::{Inner, assets::PendingSubtitles, progressive::OutputState, source::Relay};
+use crate::{
+    Inner, assets::PendingSubtitles, diagnostics::format_exit_status, progressive::OutputState,
+    source::Relay,
+};
 
 pub(crate) struct Running {
     pub child: Child,
@@ -25,10 +28,13 @@ impl Running {
             .child
             .try_wait()
             .map_err(|_| ConnectError::internal("ffmpeg wait failed"))?;
-        if status.is_some_and(|s| !s.success()) {
-            return Err(ConnectError::unavailable(
-                "ffmpeg could not transform media",
-            ));
+        if let Some(exit) = status
+            && !exit.success()
+        {
+            return Err(ConnectError::unavailable(format!(
+                "ffmpeg startup failed: process exited with {}",
+                format_exit_status(exit)
+            )));
         }
         enforce_budget(dir, limit).await?;
         Ok(status.is_some())

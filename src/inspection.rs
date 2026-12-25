@@ -1,4 +1,5 @@
 //! Standalone inspection and ready previews for an authorized source stream.
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use suyori_contracts::{
@@ -26,20 +27,47 @@ impl WorkerFfmpegPlugin {
         req: ProbeMediaRequest,
     ) -> Result<ProbeMediaResponse, ConnectError> {
         let cfg = &self.inner.config;
+        let declared_size = req.source_stream.as_option().map_or(0, |s| s.size_bytes);
         let (upstream, expiry) = self.authorize(req.source_stream.as_option())?;
+        let cache_key = upstream.probe_cache_key();
         let _slot = self.inner.probes.try_acquire().map_err(|error| {
             self.inner.metrics.rejected_probe(error);
-            ConnectError::resource_exhausted("inspection capacity reached")
+            let max = cfg.max_concurrent_sessions;
+            let active = max as usize - self.inner.probes.available_permits();
+            ConnectError::resource_exhausted(format!(
+                "probe capacity reached ({active}/{max} slots in use)"
+            ))
         })?;
         let limit = lifetime(expiry, cfg.startup_timeout_secs.min(MAX_PROBE_SECONDS))?;
         timeout(limit, async {
             if !tools_available(cfg).await {
-                return Err(ConnectError::unavailable("media tools unavailable"));
+                return Err(ConnectError::unavailable(
+                    "probe failed: media tools unavailable",
+                ));
             }
-            upstream.inspect(cfg).await?.metadata()
+            let (probe, observed_size) = upstream.inspect(cfg).await?;
+            let response = probe.metadata()?;
+            if probe.is_complete_for_transform() {
+                self.inner
+                    .probe_cache
+                    .insert(
+                        cache_key,
+                        Arc::new(probe),
+                        declared_size,
+                        observed_size,
+                        expiry,
+                    )
+                    .await;
+            }
+            Ok(response)
         })
         .await
-        .map_err(|_| ConnectError::deadline_exceeded("media inspection timed out"))?
+        .map_err(|_| {
+            ConnectError::deadline_exceeded(format!(
+                "probe failed: media inspection timed out after {}s",
+                limit.as_secs()
+            ))
+        })?
     }
 
     pub(crate) async fn generate(

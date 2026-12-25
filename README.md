@@ -20,6 +20,9 @@ Use ephemeral, size-limited storage for the scratch directory. A normal stop, sh
 | `SUYORI_WORKER_SESSION_TTL_SECS` | `14400` | Lifetime after startup |
 | `SUYORI_WORKER_STARTUP_TIMEOUT_SECS` | `120` | Time limit to prepare playable output |
 | `SUYORI_WORKER_MAX_OUTPUT_BYTES` | `8589934592` | Monitored per-session output budget (8 GiB; warns at startup below 1 GiB) |
+| `SUYORI_WORKER_MAX_FONTS` | `64` | Maximum embedded fonts retained per session (1–256) |
+| `SUYORI_WORKER_MAX_FONT_BYTES` | `16777216` | Maximum bytes per embedded font attachment (16 MiB; 12 B–64 MiB) |
+| `SUYORI_WORKER_MAX_FONT_TOTAL_BYTES` | `134217728` | Maximum combined embedded font bytes per session (128 MiB; up to 512 MiB) |
 | `SUYORI_WORKER_HW_ACCEL` | `none` | Hardware preference order, e.g. `vaapi,qsv,nvenc,none`. Include `none` to allow software fallback |
 | `SUYORI_WORKER_VAAPI_DEVICE` | `/dev/dri/renderD128` | VA-API and QSV render node |
 | `FFMPEG_BIN`, `FFPROBE_BIN` | `ffmpeg`, `ffprobe` | External media executables |
@@ -32,7 +35,7 @@ Scrape `GET /metrics` on the trusted internal listener using Prometheus. Keep th
 
 Compare `suyori_worker_slots_in_use` with `suyori_worker_slots` for each `pool`. The `playback` pool holds transform and preview sessions, including starts in progress. The `probe` pool handles standalone inspections. `suyori_worker_capacity_rejections_total` counts requests refused because that pool was full.
 
-`suyori_worker_operations_total` counts completed `probe`, `preview`, `start` and `stop` calls by `operation` and `outcome` (`success` or `failure`). Failures include capacity rejections. Repeated stops count as successful calls. The `lazy_preview` operation counts each on-demand render once, even when multiple clients fetch its assets.
+`suyori_worker_operations_total` counts completed `probe`, `preview`, `start` and `stop` calls by `operation` and `outcome` (`success` or `failure`). Failures include capacity rejections. Repeated stops count as successful calls. The `lazy_preview` operation counts each on-demand render once, even when multiple clients fetch its assets. `suyori_worker_probe_cache_total` tracks `hit` and `miss` probe-reuse lookups during `StartTransformSession`. `suyori_worker_fonts_dropped_total` counts embedded font attachments skipped when graceful degradation applies.
 
 ## Playback behavior
 
@@ -62,7 +65,7 @@ Bind the returned `transform_session_id` to the authenticated playback session. 
 
 Set `client.subtitle_formats` to the supported values (`ass`, `ssa`, `webvtt` or `vtt`) or `client.supported_subtitle_renderers` (`jassub`, `libass`). The session response includes matching tracks in `embedded_subtitles`. Embedded TrueType and OpenType fonts are validated and published immediately on progressive startup; sidecar subtitle downloads wait until FFmpeg flushes and validates all cues (returning HTTP 503 with `Retry-After: 1` if still processing after 8 seconds). A policy requiring ASS preservation rejects non-Matroska output if the player cannot use styled subtitles.
 
-The worker extracts up to 16 subtitle tracks (4 MiB each) and 32 attached TrueType or OpenType fonts (8 MiB each, 32 MiB combined) into the private session directory. Exceeding these limits fails the start. Matroska output can also retain the original embedded tracks.
+The worker extracts up to 16 subtitle tracks (4 MiB each) and attached TrueType or OpenType fonts up to the configured budgets (`SUYORI_WORKER_MAX_FONTS`, `SUYORI_WORKER_MAX_FONT_BYTES`, `SUYORI_WORKER_MAX_FONT_TOTAL_BYTES`) into the private session directory. When an input exceeds the font budget, `preserve_ass_subtitles` enforces strict rejection; otherwise the worker retains fonts that fit within budget and emits a warning and metric. Malformed attachments are always rejected. Matroska output can also retain the original embedded tracks.
 
 For `StartTransformSession`, the `chapters` list uses seconds from the requested start position. For inputs with a known duration of at most seven days, `trickplay` describes a JPEG sheet and a WebVTT index. Request either URL to start rendering. Simultaneous requests share one job. Each cue references a tile relative to the index URL. A request still waiting after 8 seconds receives HTTP 503 with `Retry-After: 1`. The rendering budget is 120 seconds.
 

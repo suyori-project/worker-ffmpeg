@@ -34,7 +34,10 @@ struct Read {
 }
 
 impl Upstream {
-    pub(crate) async fn inspect(&self, cfg: &WorkerFfmpegConfig) -> Result<Probe, ConnectError> {
+    pub(crate) async fn inspect(
+        &self,
+        cfg: &WorkerFfmpegConfig,
+    ) -> Result<(Probe, u64), ConnectError> {
         let client = Self::client()?;
         // Discover the real length even if the input descriptor has stale hints.
         let (size, _) = self.chunk(&client, 0, 0).await?;
@@ -67,7 +70,7 @@ impl Upstream {
                     if webm {
                         probe.identify_webm();
                     }
-                    return Ok(probe);
+                    return Ok((probe, size));
                 }
                 read = reads.recv() => {
                     let read = read.ok_or_else(|| ConnectError::unavailable("probe relay stopped"))?;

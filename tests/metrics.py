@@ -18,6 +18,8 @@ FAMILIES = {
     "slots": ("gauge", POOL_LABELS),
     "slots_in_use": ("gauge", POOL_LABELS),
     "capacity_rejections_total": ("counter", POOL_LABELS),
+    "probe_cache_total": ("counter", {'outcome="hit"': "hit", 'outcome="miss"': "miss"}),
+    "fonts_dropped_total": ("counter", {'reason="budget"': "budget"}),
     "operations_total": ("counter", CALL_LABELS),
 }
 ORIGIN = {"Origin": "https://player.example.invalid"}
@@ -99,6 +101,8 @@ def check(stack, fetch):
     done = scrape(stack, fetch, lint=True)
     assert done["slots_in_use"] == {"playback": 0, "probe": 0}
     assert done["capacity_rejections_total"] == {"playback": 2, "probe": 1}
+    assert done["probe_cache_total"] == {"hit": 0, "miss": 2}
+    assert done["fonts_dropped_total"] == {"budget": 0}
     assert done["operations_total"] == {
         ("probe", "success"): 1, ("probe", "failure"): 2,
         ("preview", "success"): 1, ("preview", "failure"): 1,
