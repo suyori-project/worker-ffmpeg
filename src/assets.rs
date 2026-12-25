@@ -1,4 +1,4 @@
-//! Select sidecar streams and extract them in the same pass as the main
+//! Select sidecar streams and extract them alongside or decoupled from the main
 //! transform. Attachment names are untrusted and never used as paths.
 use std::{collections::HashMap, path::Path};
 
@@ -14,6 +14,7 @@ use crate::{
 
 const MAX_TRACKS: usize = 16;
 const MAX_SUBTITLE_BYTES: u64 = 4 << 20;
+const STAGED_SUFFIX: &str = ".part";
 
 pub(crate) type Files = HashMap<String, &'static str>;
 
@@ -144,6 +145,10 @@ impl Extraction {
         Ok(plan)
     }
 
+    pub fn has_subtitles(&self) -> bool {
+        !self.subtitles.is_empty()
+    }
+
     pub fn degraded_fonts(&self) -> u64 {
         self.degraded_fonts
     }
@@ -171,6 +176,14 @@ impl Extraction {
     }
 
     pub fn map_subtitles(&self, args: &mut Vec<String>, dir: &Path) {
+        self.map_subtitles_with_suffix(args, dir, "");
+    }
+
+    pub fn map_subtitles_staged(&self, args: &mut Vec<String>, dir: &Path) {
+        self.map_subtitles_with_suffix(args, dir, STAGED_SUFFIX);
+    }
+
+    fn map_subtitles_with_suffix(&self, args: &mut Vec<String>, dir: &Path, suffix: &str) {
         for s in &self.subtitles {
             let muxer = if s.track.format == "vtt" {
                 "webvtt"
@@ -186,7 +199,9 @@ impl Extraction {
                 muxer.into(),
                 "-fs".into(),
                 (MAX_SUBTITLE_BYTES + 1).to_string(),
-                dir.join(&s.name).to_string_lossy().into_owned(),
+                dir.join(format!("{}{suffix}", s.name))
+                    .to_string_lossy()
+                    .into_owned(),
             ]);
         }
     }
@@ -277,19 +292,62 @@ impl PendingSubtitles {
     pub async fn validate_all(self, dir: &Path) -> Result<Files, ConnectError> {
         let mut files = Files::new();
         for (name, format, mime) in self.0 {
-            let (len, prefix) = inspect(&dir.join(&name)).await?;
-            if len > MAX_SUBTITLE_BYTES {
-                return Err(ConnectError::resource_exhausted(
-                    "subtitle exceeds size limit",
-                ));
-            }
-            if format == "vtt" && !prefix.starts_with(b"WEBVTT") {
-                return Err(ConnectError::data_loss("invalid extracted WebVTT"));
-            }
+            validate_subtitle(&dir.join(&name), &format).await?;
             files.insert(name, mime);
         }
         Ok(files)
     }
+
+    /// Validate all staged `.part` subtitle sidecars and atomically rename them
+    /// into place so clients never observe partial or truncated files.
+    pub async fn validate_and_publish(self, dir: &Path) -> Result<Files, ConnectError> {
+        for (name, format, _) in &self.0 {
+            if let Err(err) = validate_subtitle(&dir.join(staged_name(name)), format).await {
+                self.cleanup_staged(dir).await;
+                return Err(err);
+            }
+        }
+        let mut files = Files::new();
+        let mut published = Vec::with_capacity(self.0.len());
+        for (name, _, mime) in &self.0 {
+            if fs::rename(dir.join(staged_name(name)), dir.join(name))
+                .await
+                .is_err()
+            {
+                for done in published {
+                    let _ = fs::remove_file(dir.join(done)).await;
+                }
+                self.cleanup_staged(dir).await;
+                return Err(ConnectError::internal("failed to publish subtitle"));
+            }
+            published.push(name.clone());
+            files.insert(name.clone(), *mime);
+        }
+        Ok(files)
+    }
+
+    pub async fn cleanup_staged(&self, dir: &Path) {
+        for (name, _, _) in &self.0 {
+            let _ = fs::remove_file(dir.join(staged_name(name))).await;
+        }
+    }
+}
+
+fn staged_name(name: &str) -> String {
+    format!("{name}{STAGED_SUFFIX}")
+}
+
+async fn validate_subtitle(path: &Path, format: &str) -> Result<(), ConnectError> {
+    let (len, prefix) = inspect(path).await?;
+    if len > MAX_SUBTITLE_BYTES {
+        return Err(ConnectError::resource_exhausted(
+            "subtitle exceeds size limit",
+        ));
+    }
+    if format == "vtt" && !prefix.starts_with(b"WEBVTT") {
+        return Err(ConnectError::data_loss("invalid extracted WebVTT"));
+    }
+    Ok(())
 }
 
 pub(crate) fn is_font(s: &Stream) -> bool {
@@ -315,128 +373,4 @@ async fn inspect(path: &Path) -> Result<(u64, [u8; 6]), ConnectError> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{DEFAULT_MAX_FONT_BYTES, DEFAULT_MAX_FONT_TOTAL_BYTES, DEFAULT_MAX_FONTS};
-    use serde_json::{Value, json};
-    use suyori_contracts::connectrpc::ErrorCode;
-
-    fn default_budget() -> FontBudget {
-        FontBudget {
-            max_fonts: DEFAULT_MAX_FONTS,
-            max_font_bytes: DEFAULT_MAX_FONT_BYTES,
-            max_font_total_bytes: DEFAULT_MAX_FONT_TOTAL_BYTES,
-        }
-    }
-
-    fn plan_with(
-        streams: Vec<Value>,
-        preserve_ass: bool,
-        budget: FontBudget,
-    ) -> Result<Extraction, ConnectError> {
-        let probe = serde_json::from_value(json!({"streams":streams})).unwrap();
-        let client = ClientCapabilities {
-            subtitle_formats: vec!["ass".into()],
-            ..Default::default()
-        };
-        Extraction::plan(&probe, &client, OutputFormat::Mp4, preserve_ass, &budget)
-    }
-
-    #[test]
-    fn default_budget_handles_styled_anime_mkv_above_legacy_cliffs() {
-        let mut streams = vec![json!({"index": 0, "codec_type": "subtitle", "codec_name": "ass"})];
-        for i in 1..=48 {
-            streams.push(json!({
-                "index": i,
-                "codec_type": "attachment",
-                "codec_name": "ttf",
-                "extradata_size": 1024 * 1024
-            }));
-        }
-        let extraction = plan_with(streams, true, default_budget()).unwrap();
-        assert_eq!(extraction.fonts.len(), 48);
-        assert_eq!(extraction.degraded_fonts(), 0);
-    }
-
-    #[test]
-    fn refuses_oversized_attachments_and_excessive_streams_when_strict() {
-        let track = json!({"index":2,"codec_type":"subtitle","codec_name":"ass"});
-        let font = json!({
-            "index":3,
-            "codec_type":"attachment",
-            "codec_name":"ttf",
-            "extradata_size": DEFAULT_MAX_FONT_BYTES + 1
-        });
-        for streams in [vec![track.clone(), font], vec![track; MAX_TRACKS + 1]] {
-            assert_eq!(
-                plan_with(streams, true, default_budget())
-                    .err()
-                    .unwrap()
-                    .code,
-                ErrorCode::ResourceExhausted
-            );
-        }
-    }
-
-    #[test]
-    fn degrades_over_budget_fonts_when_policy_permits_and_retains_smaller_later_fonts() {
-        let budget = FontBudget {
-            max_fonts: 2,
-            max_font_bytes: 1000,
-            max_font_total_bytes: 1500,
-        };
-        let streams = vec![
-            json!({"index": 1, "codec_type": "subtitle", "codec_name": "ass"}),
-            json!({"index": 2, "codec_type": "attachment", "codec_name": "ttf", "extradata_size": 800}),
-            json!({"index": 3, "codec_type": "attachment", "codec_name": "ttf", "extradata_size": 1200}),
-            json!({"index": 4, "codec_type": "attachment", "codec_name": "otf", "extradata_size": 600}),
-            json!({"index": 5, "codec_type": "attachment", "codec_name": "otf", "extradata_size": 200}),
-        ];
-        // Strict policy rejects.
-        let strict = plan_with(streams.clone(), true, budget).err().unwrap();
-        assert_eq!(strict.code, ErrorCode::ResourceExhausted);
-        assert!(
-            strict
-                .message
-                .unwrap_or_default()
-                .contains("font budget exceeded")
-        );
-
-        // Permissive policy retains index 2 (800B) and index 4 (600B), skips oversized index 3 and count-excess index 5.
-        let degraded = plan_with(streams, false, budget).unwrap();
-        assert_eq!(degraded.fonts, vec![(2, 800), (4, 600)]);
-        assert_eq!(degraded.degraded_fonts(), 2);
-    }
-
-    #[test]
-    fn malformed_attachment_size_is_rejected_even_when_degradation_allowed() {
-        let streams = vec![
-            json!({"index": 1, "codec_type": "subtitle", "codec_name": "ass"}),
-            json!({"index": 2, "codec_type": "attachment", "codec_name": "ttf", "extradata_size": 4}),
-        ];
-        assert_eq!(
-            plan_with(streams, false, default_budget())
-                .err()
-                .unwrap()
-                .code,
-            ErrorCode::DataLoss
-        );
-    }
-
-    #[tokio::test]
-    async fn invalid_attachment_signature_is_not_exposed() {
-        let track = json!({"index":2,"codec_type":"subtitle","codec_name":"ass"});
-        let font =
-            json!({"index":3,"codec_type":"attachment","codec_name":"otf","extradata_size":12});
-        let extraction = plan_with(vec![track, font], false, default_budget()).unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        fs::write(dir.path().join("font-3.bin"), b"not a font!!")
-            .await
-            .unwrap();
-        let err = extraction
-            .finish(dir.path(), "id", "https://example.test")
-            .await
-            .unwrap_err();
-        assert_eq!(err.code, ErrorCode::DataLoss);
-    }
-}
+mod tests;

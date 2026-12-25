@@ -44,6 +44,24 @@ def fixture(path, run, fonts):
         "-pix_fmt", "yuv420p10le",
         "-c:a:0", "eac3", "-b:a:0", "192k",
         str(path / "prog-hevc.mkv"))
+    # Unthrottled 12s 1280x720 H.264 + ASS + VTT + fonts to prove decoupled subtitle
+    # extraction finishes promptly while CPU VIDEO_TRANSCODE is still encoding.
+    run("ffmpeg", "-nostdin", "-v", "error", "-filter_threads", "1",
+        "-f", "lavfi", "-i", "testsrc2=duration=12:size=1280x720:rate=24",
+        "-f", "lavfi", "-i", "sine=frequency=440:duration=12",
+        "-i", str(fixtures / "styled.ass"),
+        "-i", str(fixtures / "caption.vtt"),
+        "-map", "0:v:0", "-map", "1:a:0", "-map", "2:s:0", "-map", "3:s:0",
+        "-threads", "2", "-c:v", "libx264", "-preset", "ultrafast", "-b:v", "1200k",
+        "-pix_fmt", "yuv420p", "-g", "24", "-keyint_min", "24", "-sc_threshold", "0",
+        "-c:a", "aac", "-b:a", "128k",
+        "-c:s", "copy",
+        "-metadata:s:s:0", "language=eng", "-metadata:s:s:0", "title=Styled subtitle",
+        "-attach", str(ttf), "-metadata:s:t:0", "mimetype=application/x-truetype-font",
+        "-metadata:s:t:0", "filename=dejavu.ttf",
+        "-attach", str(otf), "-metadata:s:t:1", "mimetype=application/vnd.ms-opentype",
+        "-metadata:s:t:1", "filename=display.otf",
+        str(path / "prog-transcode.mkv"))
 
 
 def nginx_locations(path, fonts):
@@ -105,19 +123,37 @@ def check_progressive_mp4(stack, dest, fetch, fonts):
     assert "Content-Length" not in head_headers, (
         "expected progressive MP4 startup before full-file completion"
     )
+    assert head_headers.get("Accept-Ranges") == "bytes"
     range_headers, prefix = fetch(url, headers={"Range": "bytes=0-32767"}, status=206)
     assert range_headers["Content-Range"] == "bytes 0-32767/*"
     assert b"ftyp" in prefix and b"moov" in prefix and b"moof" in prefix
+
+    # Open-ended Range: bytes=<start>- (start > 0) within the written frontier must
+    # return 206 immediately with Content-Range: bytes start-end/* while still Writing.
+    t0 = time.monotonic()
+    open_headers, open_chunk = fetch(url, headers={"Range": "bytes=16384-"}, status=206)
+    assert time.monotonic() - t0 < 2.0, "open-ended range blocked waiting for completion"
+    assert open_headers.get("Accept-Ranges") == "bytes"
+    assert open_headers["Content-Type"] == "video/mp4"
+    open_cr = open_headers["Content-Range"]
+    assert open_cr.startswith("bytes 16384-") and open_cr.endswith("/*"), open_cr
+    assert int(open_headers["Content-Length"]) == len(open_chunk)
+    assert len(open_chunk) >= 16384
+    assert open_chunk[:16384] == prefix[16384:32768]
+    assert "Content-Length" not in fetch(url, method="HEAD")[0], (
+        "expected open-ended 206 to return while progressive MP4 is still writing"
+    )
 
     # Fonts are extracted from the Matroska header and must already be downloadable mid-stream.
     tracks = {t["format"]: t for t in result["embeddedSubtitles"]}
     for font_url, font in zip(tracks["ass"]["fontUrls"], fonts()):
         assert fetch(font_url)[1] == font.read_bytes()
 
-    # Stream the full growing file progressively through EOF.
-    headers, body = fetch(url)
+    # Range: bytes=0- while Writing must also stream cleanly through EOF without blocking.
+    headers, body = fetch(url, headers={"Range": "bytes=0-"})
     assert headers["Content-Type"] == "video/mp4"
     assert len(body) > len(prefix)
+    assert body[16384:16384 + len(open_chunk)] == open_chunk
     out = dest / "prog-remux.mp4"
     out.write_bytes(body)
     decode_at(out, 2.5)
@@ -225,6 +261,42 @@ def check_progressive_video_transcode_and_teardown(stack, dest, engine, fetch, f
     assert b"Styled sample" in fetch(tracks["ass"]["url"])[1]
     stack.stop(result)
 
+    # Decoupled subtitle extraction test: during CPU VIDEO_TRANSCODE of an unthrottled
+    # 720p MKV, ASS + VTT sidecars finalize promptly while video encoding is still active.
+    transcode = stack.start("prog-transcode.mkv", container="mp4", height=540)
+    assert transcode["activeMode"] == "DELIVERY_MODE_VIDEO_TRANSCODE"
+    tc_url = transcode["playlistOrStreamUrl"]
+    tc_tracks = {t["format"]: t for t in transcode["embeddedSubtitles"]}
+    sub_t0 = time.monotonic()
+    tc_ass = fetch(tc_tracks["ass"]["url"])[1]
+    tc_vtt = fetch(tc_tracks["vtt"]["url"])[1]
+    sub_elapsed = time.monotonic() - sub_t0
+    assert b"Style: Default,DejaVu Sans" in tc_ass and b"Styled sample" in tc_ass
+    assert tc_vtt.startswith(b"WEBVTT") and b"Sample caption" in tc_vtt
+    assert sub_elapsed < 3.0, f"decoupled subtitles took too long: {sub_elapsed:.2f}s"
+    # Staged .part files must never be exposed.
+    fetch(tc_tracks["ass"]["url"] + ".part", status=404)
+    # Open-ended range on live transcoded MP4 also succeeds immediately.
+    tc_range_headers, tc_chunk = fetch(tc_url, headers={"Range": "bytes=1024-"}, status=206)
+    assert tc_range_headers["Content-Range"].startswith("bytes 1024-")
+    assert len(tc_chunk) > 0
+    stack.stop(transcode)
+    procs = engine("exec", stack.worker, "sh", "-c",
+                   'for p in /proc/[0-9]*/comm; do cat "$p" 2>/dev/null || true; done')
+    assert "ffmpeg" not in procs.splitlines(), f"lingering ffmpeg after transcode stop: {procs}"
+
+    # Mid-stream cancellation with BOTH video transcode and decoupled subtitle extractor
+    # actively running over a throttled upstream must leave zero lingering ffmpeg processes.
+    live_tc = stack.start("throttled-prog-remux.mkv", container="mp4", height=180)
+    assert live_tc["activeMode"] == "DELIVERY_MODE_VIDEO_TRANSCODE"
+    assert "Content-Length" not in fetch(live_tc["playlistOrStreamUrl"], method="HEAD")[0]
+    stack.stop(live_tc)
+    procs = engine("exec", stack.worker, "sh", "-c",
+                   'for p in /proc/[0-9]*/comm; do cat "$p" 2>/dev/null || true; done')
+    assert "ffmpeg" not in procs.splitlines(), (
+        f"lingering ffmpeg after mid-stream VIDEO_TRANSCODE stop: {procs}"
+    )
+
     # Mid-stream cancellation test: stop while FFmpeg is actively processing a throttled MP4.
     live = stack.start("throttled-prog-audio.mkv", container="mp4")
     assert live["activeMode"] == "DELIVERY_MODE_AUDIO_TRANSCODE"
@@ -234,7 +306,7 @@ def check_progressive_video_transcode_and_teardown(stack, dest, engine, fetch, f
     procs = engine("exec", stack.worker, "sh", "-c",
                    'for p in /proc/[0-9]*/comm; do cat "$p" 2>/dev/null || true; done')
     assert "ffmpeg" not in procs.splitlines(), f"lingering ffmpeg after mid-stream stop: {procs}"
-    print("PASS progressive VIDEO_TRANSCODE HLS with ASS+fonts and clean mid-stream cancellation")
+    print("PASS progressive VIDEO_TRANSCODE HLS/MP4, decoupled ASS/VTT subtitles, and clean mid-stream cancellation")
 
 
 def check_retryable_503_and_recovery(stack, dest, engine, fetch):
@@ -265,10 +337,23 @@ def check_retryable_503_and_recovery(stack, dest, engine, fetch):
     tracks = {t["format"]: t for t in result["embeddedSubtitles"]}
     ass_url = tracks["ass"]["url"]
 
+    # An open-ended range within already-written bytes must return 206 immediately
+    # with `/*` rather than waiting for full-file completion or returning 503.
+    live_status, live_headers, live_body, live_elapsed = raw_fetch(
+        url, {"Range": "bytes=65536-"}
+    )
+    assert live_status == 206, f"in-frontier open-range: expected 206, got {live_status}"
+    assert live_elapsed < 4.0, f"in-frontier open-range took {live_elapsed:.2f}s"
+    assert live_headers.get("Accept-Ranges") == "bytes"
+    live_cr = live_headers.get("Content-Range", "")
+    assert live_cr.startswith("bytes 65536-") and live_cr.endswith("/*"), live_cr
+    assert len(live_body) > 0
+    assert live_body == expected_mp4[65536:65536 + len(live_body)]
+
     probes = [
         ("subtitle", ass_url, {}, 200),
         ("bounded-range", url, {"Range": f"bytes={near_start}-{near_end}"}, 206),
-        ("open-range", url, {"Range": "bytes=65536-"}, 206),
+        ("open-range", url, {"Range": f"bytes={near_start}-"}, 206),
     ]
     with ThreadPoolExecutor(max_workers=len(probes)) as pool:
         first_wave = list(pool.map(lambda p: raw_fetch(p[1], p[2]), probes))
@@ -299,8 +384,9 @@ def check_retryable_503_and_recovery(stack, dest, engine, fetch):
                 assert headers["Content-Range"].startswith(f"bytes {near_start}-{near_end}/")
                 assert body == expected_mp4[near_start:near_end + 1]
             elif label == "open-range":
-                assert headers["Content-Range"].startswith("bytes 65536-")
-                assert len(body) > 65536
+                assert headers["Content-Range"].startswith(f"bytes {near_start}-")
+                assert len(body) > 0
+                assert body == expected_mp4[near_start:near_start + len(body)]
             break
 
     # Verify full stream remains intact and decodable without output-budget kill.
