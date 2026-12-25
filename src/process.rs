@@ -1,21 +1,72 @@
 //! Supervise FFmpeg and bound progressive session output across all formats.
 use std::{
-    path::Path,
+    future::Future,
+    path::{Path, PathBuf},
     sync::{Arc, Weak},
     time::Duration,
 };
 
-use suyori_contracts::connectrpc::ConnectError;
+use suyori_contracts::connectrpc::{ConnectError, ErrorCode};
 use tokio::{
     process::Child,
-    sync::{oneshot, watch},
-    time::sleep,
+    sync::{
+        oneshot::{self, error::TryRecvError},
+        watch,
+    },
+    task::JoinHandle,
+    time::{sleep, timeout},
 };
 
 use crate::{
     Inner, assets::PendingSubtitles, diagnostics::format_exit_status, progressive::OutputState,
     source::Relay,
 };
+
+/// Owned handle to a supervised background FFmpeg monitor task.
+/// Stopping or dropping guarantees the underlying child process is signalled and reaped.
+pub(crate) struct ManagedProcess {
+    stop_tx: Option<oneshot::Sender<()>>,
+    monitor: Option<JoinHandle<()>>,
+}
+
+impl ManagedProcess {
+    pub fn spawn<F>(task: impl FnOnce(oneshot::Receiver<()>) -> F) -> Self
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        let (stop_tx, stop_rx) = oneshot::channel();
+        let monitor = tokio::spawn(task(stop_rx));
+        Self {
+            stop_tx: Some(stop_tx),
+            monitor: Some(monitor),
+        }
+    }
+
+    pub fn signal_stop(&mut self) {
+        if let Some(stop_tx) = self.stop_tx.take() {
+            let _ = stop_tx.send(());
+        }
+    }
+
+    pub async fn wait_and_reap(mut self) {
+        self.signal_stop();
+        if let Some(mut monitor) = self.monitor.take()
+            && timeout(Duration::from_secs(5), &mut monitor).await.is_err()
+        {
+            monitor.abort();
+            let _ = monitor.await;
+        }
+    }
+}
+
+impl Drop for ManagedProcess {
+    fn drop(&mut self) {
+        self.signal_stop();
+        if let Some(monitor) = self.monitor.take() {
+            monitor.abort();
+        }
+    }
+}
 
 pub(crate) struct Running {
     pub child: Child,
@@ -110,6 +161,72 @@ impl Running {
             }
         }
     }
+
+    /// Supervise a decoupled `-vn -an` subtitle extraction process so sidecar
+    /// assets validate, rename atomically, and become ready at network speed.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn monitor_subtitles(
+        mut self,
+        owner: Weak<Inner>,
+        id: String,
+        path: PathBuf,
+        max_output_bytes: u64,
+        state: watch::Sender<OutputState>,
+        pending_subtitles: PendingSubtitles,
+        mut stop_rx: oneshot::Receiver<()>,
+    ) {
+        loop {
+            if !matches!(stop_rx.try_recv(), Err(TryRecvError::Empty)) || owner.upgrade().is_none()
+            {
+                self.terminate().await;
+                pending_subtitles.cleanup_staged(&path).await;
+                let _ = state.send(OutputState::Failed);
+                return;
+            }
+            match self.finished(&path, max_output_bytes).await {
+                Ok(false) => {}
+                Ok(true) => {
+                    if let Err(err) = pending_subtitles.validate_and_publish(&path).await {
+                        let _ = state.send(OutputState::Failed);
+                        tracing::warn!(
+                            code = ?err.code,
+                            reason = err.message.as_deref().unwrap_or(""),
+                            "decoupled subtitle extraction produced invalid sidecars"
+                        );
+                    } else {
+                        let _ = state.send(OutputState::Complete);
+                    }
+                    return;
+                }
+                Err(err) => {
+                    self.terminate().await;
+                    pending_subtitles.cleanup_staged(&path).await;
+                    let _ = state.send(OutputState::Failed);
+                    tracing::warn!(
+                        code = ?err.code,
+                        reason = err.message.as_deref().unwrap_or(""),
+                        max_output_bytes,
+                        "decoupled subtitle extraction failed"
+                    );
+                    if err.code == ErrorCode::ResourceExhausted
+                        && let Some(inner) = owner.upgrade()
+                    {
+                        inner.sessions.lock().await.remove(&id);
+                    }
+                    return;
+                }
+            }
+            tokio::select! {
+                _ = &mut stop_rx => {
+                    self.terminate().await;
+                    pending_subtitles.cleanup_staged(&path).await;
+                    let _ = state.send(OutputState::Failed);
+                    return;
+                }
+                _ = sleep(Duration::from_millis(50)) => {}
+            }
+        }
+    }
 }
 
 pub(crate) async fn enforce_budget(path: &Path, limit: u64) -> Result<u64, ConnectError> {
@@ -135,7 +252,7 @@ pub(crate) async fn enforce_budget(path: &Path, limit: u64) -> Result<u64, Conne
 #[cfg(test)]
 mod tests {
     use super::*;
-    use suyori_contracts::connectrpc::ErrorCode;
+    use tokio::process::Command;
 
     #[tokio::test]
     async fn enforce_budget_counts_files_only_and_reports_exact_usage() {
@@ -159,5 +276,48 @@ mod tests {
                 .unwrap_or_default()
                 .contains("1000 > 999 bytes")
         );
+    }
+
+    #[tokio::test]
+    async fn managed_process_wait_and_reap_kills_and_reaps_child_cleanly() {
+        let mut child = Command::new("sleep")
+            .arg("60")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pid = child.id().unwrap();
+        let (done_tx, done_rx) = oneshot::channel();
+        let managed = ManagedProcess::spawn(move |stop_rx| async move {
+            let _ = stop_rx.await;
+            if let Ok(None) = child.try_wait() {
+                let _ = child.kill().await;
+            }
+            let _ = done_tx.send(child.try_wait().ok().flatten().is_some());
+        });
+
+        managed.wait_and_reap().await;
+        assert!(done_rx.await.unwrap());
+        assert!(!Path::new(&format!("/proc/{pid}")).exists());
+    }
+
+    #[tokio::test]
+    async fn managed_process_drop_kills_child_without_waiting() {
+        let mut child = Command::new("sleep")
+            .arg("60")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pid = child.id().unwrap();
+        let managed = ManagedProcess::spawn(move |stop_rx| async move {
+            let _ = stop_rx.await;
+            let _ = child.kill().await;
+        });
+        drop(managed);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while Path::new(&format!("/proc/{pid}")).exists() && tokio::time::Instant::now() < deadline
+        {
+            sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!Path::new(&format!("/proc/{pid}")).exists());
     }
 }

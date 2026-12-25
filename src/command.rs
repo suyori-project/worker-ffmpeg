@@ -90,9 +90,42 @@ fn encoder(
     (init, args)
 }
 
+/// Whether subtitle sidecars should be extracted in a dedicated `-vn -an`
+/// FFmpeg process decoupled from slow video transcoding.
+pub(crate) fn should_decouple_subtitles(
+    mode: suyori_contracts::suyori::common::v1::DeliveryMode,
+    assets: &crate::assets::Extraction,
+) -> bool {
+    mode == DELIVERY_MODE_VIDEO_TRANSCODE && assets.has_subtitles()
+}
+
 /// Build shell-free arguments for a validated transform.
 pub fn build_ffmpeg_args(spec: &FfmpegInvocation<'_>) -> Vec<String> {
     session_args(spec, &crate::assets::Extraction::default())
+}
+
+/// Build shell-free arguments for lightweight subtitle-only sidecar extraction
+/// writing into staged `.part` files before atomic publication.
+pub(crate) fn subtitle_args(
+    input_port: u16,
+    start_position_seconds: f64,
+    output_dir: &Path,
+    assets: &crate::assets::Extraction,
+) -> Vec<String> {
+    let mut args = vec![
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-nostdin".into(),
+        "-y".into(),
+    ];
+    if start_position_seconds > 0.0 {
+        args.extend(["-ss".into(), format!("{start_position_seconds:.3}")]);
+    }
+    args.extend(["-vn".into(), "-an".into(), "-dn".into()]);
+    args.extend(input_args(input_port));
+    assets.map_subtitles_staged(&mut args, output_dir);
+    args
 }
 
 pub(crate) fn session_args(
@@ -252,7 +285,9 @@ pub(crate) fn session_args(
             .to_string_lossy()
             .into_owned(),
     );
-    assets.map_subtitles(&mut args, spec.output_dir);
+    if !should_decouple_subtitles(spec.mode, assets) {
+        assets.map_subtitles(&mut args, spec.output_dir);
+    }
     args
 }
 
@@ -297,3 +332,6 @@ pub(crate) async fn success(command: &mut Command) -> bool {
         .status();
     matches!(tokio::time::timeout(Duration::from_secs(4),status).await,Ok(Ok(result)) if result.success())
 }
+
+#[cfg(test)]
+mod tests;
