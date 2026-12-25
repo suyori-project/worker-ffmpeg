@@ -99,7 +99,7 @@ impl Upstream {
             .no_proxy()
             .redirect(Policy::none())
             .connect_timeout(Duration::from_secs(5))
-            .read_timeout(Duration::from_secs(20))
+            .read_timeout(Duration::from_secs(60))
             .build()
             .map_err(|_| ConnectError::internal("cannot create upstream client"))
     }

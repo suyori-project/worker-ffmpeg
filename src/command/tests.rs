@@ -30,45 +30,40 @@ fn sample_extraction() -> Extraction {
 }
 
 #[test]
-fn video_transcode_decouples_subtitle_extraction_without_duplicate_outputs() {
+fn subtitles_are_always_decoupled_and_anchored_at_zero_across_all_modes() {
     let assets = sample_extraction();
     let dir = Path::new("/tmp/sub-decouple-test");
-    let spec = FfmpegInvocation {
-        input_port: 4242,
-        mode: DELIVERY_MODE_VIDEO_TRANSCODE,
-        output: OutputFormat::Mp4,
-        hw_accel: HARDWARE_ACCEL_KIND_NONE,
-        vaapi_device: "/dev/dri/renderD128",
-        max_video_bitrate_kbps: None,
-        scale_height: Some(720),
-        tone_map: false,
-        max_channels: 2,
-        start_position_seconds: 15.25,
-        output_dir: dir,
-    };
-    assert!(should_decouple_subtitles(spec.mode, &assets));
-    assert!(!should_decouple_subtitles(
+    for mode in [
         DELIVERY_MODE_LOSSLESS_REMUX,
-        &assets
-    ));
-    assert!(!should_decouple_subtitles(
         DELIVERY_MODE_AUDIO_TRANSCODE,
-        &assets
-    ));
-    assert!(!should_decouple_subtitles(
         DELIVERY_MODE_VIDEO_TRANSCODE,
-        &Extraction::default()
-    ));
+    ] {
+        assert!(should_decouple_subtitles(mode, &assets));
+        assert!(!should_decouple_subtitles(mode, &Extraction::default()));
+        let spec = FfmpegInvocation {
+            input_port: 4242,
+            mode,
+            output: OutputFormat::Mp4,
+            hw_accel: HARDWARE_ACCEL_KIND_NONE,
+            vaapi_device: "/dev/dri/renderD128",
+            max_video_bitrate_kbps: None,
+            scale_height: None,
+            tone_map: false,
+            max_channels: 2,
+            start_position_seconds: 15.25,
+            output_dir: dir,
+        };
+        let main = session_args(&spec, &assets, Some("hevc"));
+        assert!(main.iter().any(|a| a == "-dump_attachment:4"));
+        assert!(!main.iter().any(|a| a.contains("track-2.ass")));
+        assert!(!main.iter().any(|a| a.contains("track-3.vtt")));
+        if mode != DELIVERY_MODE_VIDEO_TRANSCODE {
+            assert!(main.windows(2).any(|w| w == ["-tag:v", "hvc1"]));
+        }
+    }
 
-    let main = session_args(&spec, &assets);
-    // Main video process dumps fonts from container header, encodes video/audio,
-    // and does NOT emit competing subtitle sidecar outputs.
-    assert!(main.iter().any(|a| a == "-dump_attachment:4"));
-    assert!(!main.iter().any(|a| a.contains("track-2.ass")));
-    assert!(!main.iter().any(|a| a.contains("track-3.vtt")));
-
-    let sub = subtitle_args(4242, 15.25, dir, &assets);
-    assert!(sub.windows(2).any(|w| w == ["-ss", "15.250"]));
+    let sub = subtitle_args(4242, dir, &assets);
+    assert!(!sub.iter().any(|a| a == "-ss"));
     assert!(sub.windows(3).any(|w| w == ["-vn", "-an", "-dn"]));
     assert!(
         sub.windows(2)
@@ -86,23 +81,75 @@ fn video_transcode_decouples_subtitle_extraction_without_duplicate_outputs() {
 }
 
 #[test]
-fn remux_keeps_inline_subtitle_extraction_in_main_process() {
-    let assets = sample_extraction();
-    let dir = Path::new("/tmp/sub-remux-test");
-    let spec = FfmpegInvocation {
-        input_port: 4242,
-        mode: DELIVERY_MODE_LOSSLESS_REMUX,
-        output: OutputFormat::Mp4,
-        hw_accel: HARDWARE_ACCEL_KIND_NONE,
-        vaapi_device: "/dev/dri/renderD128",
-        max_video_bitrate_kbps: None,
-        scale_height: None,
-        tone_map: false,
-        max_channels: 2,
-        start_position_seconds: 0.0,
-        output_dir: dir,
-    };
-    let main = session_args(&spec, &assets);
-    assert!(main.iter().any(|a| a == "/tmp/sub-remux-test/track-2.ass"));
-    assert!(main.iter().any(|a| a == "/tmp/sub-remux-test/track-3.vtt"));
+fn hls_runner_args_preserve_timestamps_hevc_tag_and_throwaway_init_on_seek() {
+    let dir = Path::new("/tmp/hls-runner-test");
+    let copy_args = hls_runner_args(
+        &HlsRunnerInvocation {
+            input_port: 5555,
+            mode: DELIVERY_MODE_AUDIO_TRANSCODE,
+            hw_accel: HARDWARE_ACCEL_KIND_NONE,
+            vaapi_device: "/dev/dri/renderD128",
+            source_video_codec: "hevc",
+            max_video_bitrate_kbps: None,
+            scale_height: None,
+            tone_map: false,
+            max_channels: 2,
+            start_position_seconds: 60.0,
+            start_number: 10,
+            init_filename: "init_gen_1.mp4",
+            playlist_filename: "gen_1.m3u8",
+            output_dir: dir,
+        },
+        None,
+    );
+    assert!(copy_args.iter().any(|a| a == "-noaccurate_seek"));
+    assert!(copy_args.iter().any(|a| a == "-copyts"));
+    assert!(copy_args.windows(2).any(|w| w == ["-tag:v", "hvc1"]));
+    assert!(copy_args.windows(2).any(|w| w == ["-start_number", "10"]));
+    assert!(
+        copy_args
+            .windows(2)
+            .any(|w| w == ["-hls_fmp4_init_filename", "init_gen_1.mp4"])
+    );
+    assert!(
+        copy_args
+            .windows(2)
+            .any(|w| w == ["-hls_segment_options", "movflags=+frag_discont"])
+    );
+    assert!(
+        copy_args
+            .windows(2)
+            .any(|w| w == ["-hls_flags", "independent_segments+temp_file"])
+    );
+
+    let transcode_args = hls_runner_args(
+        &HlsRunnerInvocation {
+            input_port: 5555,
+            mode: DELIVERY_MODE_VIDEO_TRANSCODE,
+            hw_accel: HARDWARE_ACCEL_KIND_NONE,
+            vaapi_device: "/dev/dri/renderD128",
+            source_video_codec: "hevc",
+            max_video_bitrate_kbps: Some(4000),
+            scale_height: Some(720),
+            tone_map: false,
+            max_channels: 2,
+            start_position_seconds: 60.0,
+            start_number: 10,
+            init_filename: "init_gen_2.mp4",
+            playlist_filename: "gen_2.m3u8",
+            output_dir: dir,
+        },
+        None,
+    );
+    assert!(
+        transcode_args
+            .windows(2)
+            .any(|w| w == ["-output_ts_offset", "60.000000"])
+    );
+    assert!(
+        transcode_args
+            .windows(2)
+            .any(|w| w == ["-force_key_frames", "expr:gte(t,n_forced*6)"])
+    );
+    assert!(!transcode_args.iter().any(|a| a == "-tag:v"));
 }

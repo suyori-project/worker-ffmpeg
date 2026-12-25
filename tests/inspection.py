@@ -206,7 +206,11 @@ def previews(stack, dest, engine, fetch, scratch):
     assert sorted(engine("exec", stack.worker, "find", scratch, "-type", "f",
                          "-exec", "basename", "{}", ";").splitlines()) == ["preview.jpg", "trickplay.vtt"]
     stack.rpc("GenerateTrickplay", request(), "resource_exhausted")
-    stack.start(code="resource_exhausted")
+    # DirectStream trickplay uses isolated preview_slots and never consumes transform capacity.
+    caps = stack.rpc("GetTransformCapabilities", {})["capabilities"]
+    assert caps.get("activeSessions", 0) == 0, caps
+    concurrent = stack.start("sample.mkv")
+    stack.rpc("StopTransformSession", {"transformSessionId": concurrent["transformSessionId"]})
     vtt, sprite = sheet["vttUrl"], sheet["spriteUrls"][0]
     headers, body = fetch(vtt)
     assert headers["Content-Type"].startswith("text/vtt") and body.startswith(b"WEBVTT")

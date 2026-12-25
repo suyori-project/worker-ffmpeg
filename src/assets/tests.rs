@@ -104,6 +104,42 @@ fn malformed_attachment_size_is_rejected_even_when_degradation_allowed() {
 }
 
 #[tokio::test]
+async fn ttc_and_woff_fonts_publish_with_expected_extensions_and_mimes() {
+    let streams = vec![
+        json!({"index": 1, "codec_type": "subtitle", "codec_name": "ass"}),
+        json!({"index": 2, "codec_type": "attachment", "codec_name": "none", "extradata_size": 16, "tags": {"mimetype": "font/collection"}}),
+        json!({"index": 3, "codec_type": "attachment", "codec_name": "woff2", "extradata_size": 16}),
+    ];
+    let extraction = plan_with(streams, true, default_budget()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("font-2.bin"),
+        b"ttcf\x00\x01\x00\x0012345678",
+    )
+    .await
+    .unwrap();
+    fs::write(
+        dir.path().join("font-3.bin"),
+        b"wOF2\x00\x01\x00\x0012345678",
+    )
+    .await
+    .unwrap();
+    let (fonts, files) = extraction
+        .publish_fonts(dir.path(), "https://example.test")
+        .await
+        .unwrap();
+    assert_eq!(
+        fonts,
+        vec![
+            "https://example.test/font-2.ttc",
+            "https://example.test/font-3.woff2"
+        ]
+    );
+    assert_eq!(files.get("font-2.ttc"), Some(&"font/collection"));
+    assert_eq!(files.get("font-3.woff2"), Some(&"font/woff2"));
+}
+
+#[tokio::test]
 async fn invalid_attachment_signature_is_not_exposed() {
     let track = json!({"index":2,"codec_type":"subtitle","codec_name":"ass"});
     let font = json!({"index":3,"codec_type":"attachment","codec_name":"otf","extradata_size":12});

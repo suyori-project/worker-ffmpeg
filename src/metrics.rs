@@ -71,6 +71,7 @@ pub(crate) struct Metrics {
     pub stop: Outcomes,
     pub lazy_preview: Arc<Outcomes>,
     playback_rejections: Counter,
+    preview_rejections: Counter,
     probe_rejections: Counter,
     probe_cache_hits: Counter,
     probe_cache_misses: Counter,
@@ -81,6 +82,12 @@ impl Metrics {
     pub fn rejected_playback(&self, error: TryAcquireError) {
         if error == TryAcquireError::NoPermits {
             self.playback_rejections.increment();
+        }
+    }
+
+    pub fn rejected_preview(&self, error: TryAcquireError) {
+        if error == TryAcquireError::NoPermits {
+            self.preview_rejections.increment();
         }
     }
 
@@ -102,19 +109,22 @@ impl Metrics {
         self.fonts_dropped.add(count);
     }
 
-    fn render(&self, limit: usize, playback: usize, probes: usize) -> String {
+    fn render(&self, limit: usize, playback: usize, previews: usize, probes: usize) -> String {
         let mut body = format!(
             "# HELP suyori_worker_slots Configured concurrent slots per pool.\n\
              # TYPE suyori_worker_slots gauge\n\
              suyori_worker_slots{{pool=\"playback\"}} {limit}\n\
+             suyori_worker_slots{{pool=\"preview\"}} {limit}\n\
              suyori_worker_slots{{pool=\"probe\"}} {limit}\n\
              # HELP suyori_worker_slots_in_use Reserved slots including work in progress.\n\
              # TYPE suyori_worker_slots_in_use gauge\n\
              suyori_worker_slots_in_use{{pool=\"playback\"}} {playback}\n\
+             suyori_worker_slots_in_use{{pool=\"preview\"}} {previews}\n\
              suyori_worker_slots_in_use{{pool=\"probe\"}} {probes}\n\
              # HELP suyori_worker_capacity_rejections_total Requests refused because a pool was full.\n\
              # TYPE suyori_worker_capacity_rejections_total counter\n\
              suyori_worker_capacity_rejections_total{{pool=\"playback\"}} {}\n\
+             suyori_worker_capacity_rejections_total{{pool=\"preview\"}} {}\n\
              suyori_worker_capacity_rejections_total{{pool=\"probe\"}} {}\n\
              # HELP suyori_worker_probe_cache_total Probe reuse lookups during transform session startup.\n\
              # TYPE suyori_worker_probe_cache_total counter\n\
@@ -126,6 +136,7 @@ impl Metrics {
              # HELP suyori_worker_operations_total Completed worker calls and on-demand preview jobs by outcome.\n\
              # TYPE suyori_worker_operations_total counter\n",
             self.playback_rejections.value(),
+            self.preview_rejections.value(),
             self.probe_rejections.value(),
             self.probe_cache_hits.value(),
             self.probe_cache_misses.value(),
@@ -163,6 +174,7 @@ async fn scrape(State(worker): State<WorkerFfmpegPlugin>) -> impl IntoResponse {
     let body = inner.metrics.render(
         limit,
         worker.active_session_count(),
+        limit - inner.preview_slots.available_permits(),
         limit - inner.probes.available_permits(),
     );
     (

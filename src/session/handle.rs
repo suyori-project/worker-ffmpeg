@@ -1,20 +1,40 @@
 //! Owned transform session handle and signed-asset routing metadata.
-use std::time::Instant;
+use std::sync::{
+    Arc, OnceLock,
+    atomic::{AtomicU64, Ordering::Relaxed},
+};
+use std::time::{Duration, Instant};
 
+use suyori_plugin_sdk::axum::body::Bytes;
 use tempfile::TempDir;
 use tokio::sync::{OwnedSemaphorePermit, watch};
 use tokio::task::JoinHandle;
 
 use crate::{
-    OutputFormat, assets::Files, process::ManagedProcess, progressive::OutputState,
+    OutputFormat,
+    assets::Files,
+    hls::{HlsSession, runner::parse_segment_index},
+    process::ManagedProcess,
+    progressive::OutputState,
     trickplay::Preview,
 };
+
+fn monotonic_epoch() -> Instant {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    *EPOCH.get_or_init(Instant::now)
+}
+
+fn now_ms() -> u64 {
+    monotonic_epoch().elapsed().as_millis() as u64
+}
 
 pub(crate) struct Session {
     pub dir: TempDir,
     pub expires: Instant,
-    _permit: OwnedSemaphorePermit,
+    last_accessed: AtomicU64,
+    _preview_permit: Option<OwnedSemaphorePermit>,
     format: Option<OutputFormat>,
+    pub hls: Option<Arc<HlsSession>>,
     pub output_state: watch::Receiver<OutputState>,
     pub subtitle_state: watch::Receiver<OutputState>,
     monitors: Vec<ManagedProcess>,
@@ -26,6 +46,9 @@ pub(crate) struct Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        if let Some(hls) = &self.hls {
+            hls.signal_stop_sync();
+        }
         for task in &self.tasks {
             task.abort();
         }
@@ -38,8 +61,8 @@ impl Session {
     pub(crate) fn new(
         dir: TempDir,
         expires: Instant,
-        permit: OwnedSemaphorePermit,
         format: OutputFormat,
+        hls: Option<Arc<HlsSession>>,
         output_state: watch::Receiver<OutputState>,
         subtitle_state: watch::Receiver<OutputState>,
         files: Files,
@@ -48,8 +71,10 @@ impl Session {
         Self {
             dir,
             expires,
-            _permit: permit,
+            last_accessed: AtomicU64::new(now_ms()),
+            _preview_permit: None,
             format: Some(format),
+            hls,
             output_state,
             subtitle_state,
             monitors: vec![],
@@ -58,6 +83,47 @@ impl Session {
             pending_subtitles,
             preview: None,
         }
+    }
+
+    pub(crate) fn preview_only(
+        dir: TempDir,
+        preview_permit: OwnedSemaphorePermit,
+        expires: Instant,
+        files: Files,
+    ) -> Self {
+        let (_, output_state) = watch::channel(OutputState::Complete);
+        let subtitle_state = output_state.clone();
+        Self {
+            dir,
+            expires,
+            last_accessed: AtomicU64::new(now_ms()),
+            _preview_permit: Some(preview_permit),
+            format: None,
+            hls: None,
+            output_state,
+            subtitle_state,
+            monitors: vec![],
+            tasks: vec![],
+            files,
+            pending_subtitles: Files::new(),
+            preview: None,
+        }
+    }
+
+    pub(crate) fn touch(&self) {
+        self.last_accessed.store(now_ms(), Relaxed);
+    }
+
+    pub(crate) fn last_accessed_ms(&self) -> u64 {
+        self.last_accessed.load(Relaxed)
+    }
+
+    pub(crate) fn idle_duration(&self) -> Duration {
+        Duration::from_millis(now_ms().saturating_sub(self.last_accessed.load(Relaxed)))
+    }
+
+    pub(crate) fn is_preview_only(&self) -> bool {
+        self._preview_permit.is_some()
     }
 
     pub(crate) fn push_monitor(&mut self, process: ManagedProcess) {
@@ -69,6 +135,9 @@ impl Session {
     }
 
     pub(crate) async fn close(mut self) {
+        if let Some(hls) = self.hls.take() {
+            hls.close().await;
+        }
         for monitor in &mut self.monitors {
             monitor.signal_stop();
         }
@@ -82,29 +151,6 @@ impl Session {
         drop(self);
     }
 
-    pub(crate) fn preview_only(
-        dir: TempDir,
-        permit: OwnedSemaphorePermit,
-        expires: Instant,
-        files: Files,
-    ) -> Self {
-        let (_, output_state) = watch::channel(OutputState::Complete);
-        let subtitle_state = output_state.clone();
-        Self {
-            dir,
-            expires,
-            _permit: permit,
-            format: None,
-            output_state,
-            subtitle_state,
-            monitors: vec![],
-            tasks: vec![],
-            files,
-            pending_subtitles: Files::new(),
-            preview: None,
-        }
-    }
-
     pub fn is_progressive_stream(&self, name: &str) -> bool {
         self.format
             .is_some_and(|fmt| !fmt.is_hls() && name == fmt.filename())
@@ -112,6 +158,21 @@ impl Session {
 
     pub fn pending_subtitle_mime(&self, name: &str) -> Option<&'static str> {
         self.pending_subtitles.get(name).copied()
+    }
+
+    pub fn hls_playlist(&self, name: &str) -> Option<Bytes> {
+        if name == "index.m3u8"
+            && let Some(hls) = &self.hls
+        {
+            return Some(Bytes::copy_from_slice(hls.playlist_m3u8().as_bytes()));
+        }
+        None
+    }
+
+    pub fn hls_segment(&self, name: &str) -> Option<(Arc<HlsSession>, usize)> {
+        let hls = self.hls.as_ref()?;
+        let idx = parse_segment_index(name)?;
+        hls.has_segment(idx).then(|| (Arc::clone(hls), idx))
     }
 
     pub fn content_type(&self, name: &str) -> Option<&'static str> {

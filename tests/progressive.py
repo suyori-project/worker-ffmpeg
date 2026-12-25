@@ -44,6 +44,16 @@ def fixture(path, run, fonts):
         "-pix_fmt", "yuv420p10le",
         "-c:a:0", "eac3", "-b:a:0", "192k",
         str(path / "prog-hevc.mkv"))
+    # 72s H.264 + AAC + ASS MKV to test random-access VOD HLS jump to seg_00010.m4s (>60% in).
+    run("ffmpeg", "-nostdin", "-v", "error", "-filter_threads", "1",
+        "-f", "lavfi", "-i", "testsrc2=duration=72:size=320x180:rate=24",
+        "-f", "lavfi", "-i", "sine=frequency=440:duration=72",
+        "-i", str(fixtures / "styled.ass"),
+        "-map", "0:v:0", "-map", "1:a:0", "-map", "2:s:0",
+        "-threads", "2", "-c:v", "libx264", "-preset", "ultrafast", "-b:v", "400k",
+        "-pix_fmt", "yuv420p", "-g", "48", "-keyint_min", "48", "-sc_threshold", "0",
+        "-c:a", "aac", "-b:a", "96k", "-c:s", "copy",
+        str(path / "vod-seek.mkv"))
     # Unthrottled 12s 1280x720 H.264 + ASS + VTT + fonts to prove decoupled subtitle
     # extraction finishes promptly while CPU VIDEO_TRANSCODE is still encoding.
     run("ffmpeg", "-nostdin", "-v", "error", "-filter_threads", "1",
@@ -103,13 +113,21 @@ def decode_at(file, seek, *, min_hashes=3):
     assert len(hashes) == min_hashes, f"expected {min_hashes} advancing frames at ss={seek}"
 
 
-def _wait_hls_complete(fetch, url):
-    for _ in range(200):
-        headers, playlist = fetch(url)
-        if b"#EXT-X-ENDLIST" in playlist:
-            return headers, playlist
-        time.sleep(0.05)
-    raise AssertionError("HLS playlist did not finish with #EXT-X-ENDLIST")
+def _fetch_segment(fetch, url):
+    from urllib.error import HTTPError
+    from urllib.request import Request, urlopen
+
+    deadline = time.monotonic() + 25.0
+    while True:
+        try:
+            with urlopen(Request(url), timeout=20) as resp:
+                assert resp.status == 200, resp.status
+                return resp.headers, resp.read()
+        except HTTPError as err:
+            if err.code == 503 and time.monotonic() < deadline:
+                time.sleep(1.0)
+                continue
+            raise
 
 
 def check_progressive_mp4(stack, dest, fetch, fonts):
@@ -200,13 +218,12 @@ def check_progressive_hls_fmp4(stack, dest, fetch):
     assert result["outputStream"]["audioCodec"] == "aac"
     url = result["playlistOrStreamUrl"]
 
-    # Immediately verify playlist is live (no ENDLIST yet) and init+seg0 already decode!
-    headers, live_playlist = fetch(url)
+    # Immediately verify upfront VOD playlist (complete #EXT-X-ENDLIST at t=0) and init+seg0 decode!
+    headers, vod_playlist = fetch(url)
     assert headers["Content-Type"] == "application/vnd.apple.mpegurl"
-    assert b"#EXT-X-ENDLIST" not in live_playlist, (
-        "expected progressive fMP4 HLS startup while FFmpeg is still running"
-    )
-    assert b'#EXT-X-MAP:URI="init.mp4"' in live_playlist
+    assert b"#EXT-X-PLAYLIST-TYPE:VOD" in vod_playlist
+    assert b"#EXT-X-ENDLIST" in vod_playlist
+    assert b'#EXT-X-MAP:URI="init.mp4"' in vod_playlist
     init_headers, init_bytes = fetch(urljoin(url, "init.mp4"))
     assert init_headers["Content-Type"] == "video/mp4"
     seg0_headers, seg0_bytes = fetch(urljoin(url, "seg_00000.m4s"))
@@ -214,21 +231,24 @@ def check_progressive_hls_fmp4(stack, dest, fetch):
     early = dest / "early-hevc.mp4"
     early.write_bytes(init_bytes + seg0_bytes)
     decode_at(early, 0.5)
+    codec_tag = subprocess.check_output([
+        "ffprobe", "-v", "error", "-select_streams", "v:0",
+        "-show_entries", "stream=codec_tag_string", "-of", "csv=p=0", str(early),
+    ], text=True).strip()
+    assert codec_tag == "hvc1", f"expected hvc1 tag for HEVC HLS fMP4, got {codec_tag}"
 
-    # Wait for full playlist completion, verify multi-segment seek and ASS sidecar.
-    _, final_playlist = _wait_hls_complete(fetch, url)
-    names = [line for line in final_playlist.decode().splitlines() if not line.startswith("#")]
+    names = [line for line in vod_playlist.decode().splitlines() if not line.startswith("#")]
     assert len(names) >= 2
     hls_dir = dest / "hls-fmp4"
     hls_dir.mkdir(exist_ok=True)
     (hls_dir / "init.mp4").write_bytes(init_bytes)
     for name in names:
-        (hls_dir / name).write_bytes(fetch(urljoin(url, name))[1])
-    (hls_dir / "index.m3u8").write_bytes(final_playlist)
+        (hls_dir / name).write_bytes(_fetch_segment(fetch, urljoin(url, name))[1])
+    (hls_dir / "index.m3u8").write_bytes(vod_playlist)
     decode_at(hls_dir / "index.m3u8", 5.5)
     assert b"Styled sample" in fetch(result["embeddedSubtitles"][0]["url"])[1]
     stack.stop(result)
-    print("PASS progressive AUDIO_TRANSCODE fMP4 HLS (10-bit HEVC mid-stream decode, multi-segment seek, ASS)")
+    print("PASS dynamic VOD AUDIO_TRANSCODE fMP4 HLS (10-bit HEVC hvc1, instant ENDLIST, multi-segment decode, ASS)")
 
 
 def check_progressive_video_transcode_and_teardown(stack, dest, engine, fetch, fonts):
@@ -237,29 +257,53 @@ def check_progressive_video_transcode_and_teardown(stack, dest, engine, fetch, f
     assert result["activeMode"] == "DELIVERY_MODE_VIDEO_TRANSCODE"
     url = result["playlistOrStreamUrl"]
 
-    _, live_playlist = fetch(url)
-    assert b"#EXT-X-ENDLIST" not in live_playlist, (
-        "expected progressive VIDEO_TRANSCODE HLS startup while FFmpeg is still running"
-    )
-    # First TS segment is immediately decodable and fonts are already ready!
-    seg0 = dest / "early-video.ts"
-    seg0.write_bytes(fetch(urljoin(url, "seg_00000.ts"))[1])
+    _, vod_playlist = fetch(url)
+    assert b"#EXT-X-PLAYLIST-TYPE:VOD" in vod_playlist
+    assert b"#EXT-X-ENDLIST" in vod_playlist
+    # First fMP4 segment is immediately decodable and fonts are already ready!
+    init_bytes = fetch(urljoin(url, "init.mp4"))[1]
+    seg0_bytes = fetch(urljoin(url, "seg_00000.m4s"))[1]
+    seg0 = dest / "early-video.mp4"
+    seg0.write_bytes(init_bytes + seg0_bytes)
     decode_at(seg0, 0)
     tracks = {t["format"]: t for t in result["embeddedSubtitles"]}
     for font_url, font in zip(tracks["ass"]["fontUrls"], fonts()):
         assert fetch(font_url)[1] == font.read_bytes()
 
-    _, final_playlist = _wait_hls_complete(fetch, url)
-    names = [line for line in final_playlist.decode().splitlines() if not line.startswith("#")]
+    names = [line for line in vod_playlist.decode().splitlines() if not line.startswith("#")]
     assert len(names) >= 2
-    ts_dir = dest / "hls-ts"
-    ts_dir.mkdir(exist_ok=True)
+    fmp4_dir = dest / "hls-tc-fmp4"
+    fmp4_dir.mkdir(exist_ok=True)
+    (fmp4_dir / "init.mp4").write_bytes(init_bytes)
     for name in names:
-        (ts_dir / name).write_bytes(fetch(urljoin(url, name))[1])
-    (ts_dir / "index.m3u8").write_bytes(final_playlist)
-    decode_at(ts_dir / "index.m3u8", 5.5)
+        (fmp4_dir / name).write_bytes(_fetch_segment(fetch, urljoin(url, name))[1])
+    (fmp4_dir / "index.m3u8").write_bytes(vod_playlist)
+    decode_at(fmp4_dir / "index.m3u8", 5.5)
     assert b"Styled sample" in fetch(tracks["ass"]["url"])[1]
     stack.stop(result)
+
+    # Random-access VOD HLS jump to seg_00010.m4s on 72s MKV without fetching segments 1..9.
+    seek_res = stack.start("vod-seek.mkv", container="hls")
+    seek_url = seek_res["playlistOrStreamUrl"]
+    _, seek_m3u8 = fetch(seek_url)
+    assert b"#EXT-X-PLAYLIST-TYPE:VOD" in seek_m3u8 and b"seg_00010.m4s" in seek_m3u8
+    init_before = fetch(urljoin(seek_url, "init.mp4"))[1]
+    seg10_headers, seg10_bytes = fetch(urljoin(seek_url, "seg_00010.m4s"))
+    assert seg10_headers["Content-Type"] == "video/iso.segment"
+    assert b"moof" in seg10_bytes and b"mdat" in seg10_bytes
+    assert fetch(urljoin(seek_url, "init.mp4"))[1] == init_before
+    jumped = dest / "jumped-seg10.mp4"
+    jumped.write_bytes(init_before + seg10_bytes)
+    start_ts = float(subprocess.check_output([
+        "ffprobe", "-v", "error", "-select_streams", "v:0",
+        "-show_entries", "stream=start_time", "-of", "csv=p=0", str(jumped),
+    ], text=True).strip())
+    assert 57.0 <= start_ts <= 63.0, f"expected seg_00010 near 60s, got {start_ts}"
+    assert b"Styled sample" in fetch(seek_res["embeddedSubtitles"][0]["url"])[1]
+    stack.stop(seek_res)
+    procs = engine("exec", stack.worker, "sh", "-c",
+                   'for p in /proc/[0-9]*/comm; do cat "$p" 2>/dev/null || true; done')
+    assert "ffmpeg" not in procs.splitlines(), f"lingering ffmpeg after VOD seek stop: {procs}"
 
     # Decoupled subtitle extraction test: during CPU VIDEO_TRANSCODE of an unthrottled
     # 720p MKV, ASS + VTT sidecars finalize promptly while video encoding is still active.

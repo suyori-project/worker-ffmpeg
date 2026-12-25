@@ -2,6 +2,7 @@
 mod progressive;
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use hmac::{Hmac, Mac};
@@ -9,6 +10,7 @@ use sha2::Sha256;
 use suyori_contracts::connectrpc::ConnectError;
 use suyori_plugin_sdk::axum::{
     Router,
+    body::{Body, Bytes},
     extract::{Path, Request, State},
     http::{HeaderMap, HeaderValue, Method, StatusCode, header::*},
     response::{IntoResponse, Response},
@@ -24,15 +26,15 @@ use tower_service::Service;
 
 use crate::{
     WorkerFfmpegPlugin,
+    hls::{HlsSession, SegmentOutcome},
     progressive::OutputState,
     trickplay::{Preview, PreviewState},
 };
 
 type Signature = Hmac<Sha256>;
 
-/// Upper bound on waiting for progressive media bytes, subtitles, or previews
-/// before returning retryable `503 Service Unavailable`. Kept strictly below
-/// `core`'s 30s progressive grant timeout and `media-relay`'s upstream timeout.
+/// Upper bound on waiting for progressive media bytes, HLS segments, subtitles,
+/// or previews before returning retryable `503 Service Unavailable`.
 pub(crate) const PROGRESSIVE_WAIT_LIMIT: Duration = Duration::from_secs(8);
 pub(crate) const RETRY_AFTER_SECS: &str = "1";
 
@@ -45,6 +47,8 @@ enum WaitOutcome {
 
 enum AssetKind {
     Static,
+    MemoryBytes(Bytes),
+    HlsSegment { hls: Arc<HlsSession>, index: usize },
     ProgressiveStream(watch::Receiver<OutputState>),
     PendingSubtitle(watch::Receiver<OutputState>),
     Preview(Preview),
@@ -74,12 +78,21 @@ impl WorkerFfmpegPlugin {
     ) -> Option<(PathBuf, &'static str, AssetKind, Instant)> {
         let signature = hex::decode(tag).ok()?;
         self.sign(id).ok()?.verify_slice(&signature).ok()?;
+        let idle_timeout = Duration::from_secs(self.inner.config.idle_timeout_secs);
         let sessions = self.inner.sessions.lock().await;
         let session = sessions.get(id)?;
-        if session.expires <= Instant::now() {
+        if session.expires <= Instant::now() || session.idle_duration() >= idle_timeout {
             return None;
         }
-        let (mime, kind) = if let (Some(mime), Some(render)) =
+        session.touch();
+        let (mime, kind) = if let Some(playlist) = session.hls_playlist(filename) {
+            (
+                "application/vnd.apple.mpegurl",
+                AssetKind::MemoryBytes(playlist),
+            )
+        } else if let Some((hls, index)) = session.hls_segment(filename) {
+            ("video/iso.segment", AssetKind::HlsSegment { hls, index })
+        } else if let (Some(mime), Some(render)) =
             (Preview::mime(filename), session.preview.as_ref())
         {
             (mime, AssetKind::Preview(render.clone()))
@@ -129,6 +142,12 @@ async fn serve_asset(
         .await
         .ok_or(StatusCode::NOT_FOUND)?;
     match kind {
+        AssetKind::MemoryBytes(bytes) => serve_memory(bytes, mime, expires, request),
+        AssetKind::HlsSegment { hls, index } => match hls.ensure_segment(index, expires).await {
+            SegmentOutcome::Ready(seg_path) => serve_static(seg_path, mime, expires, request).await,
+            SegmentOutcome::RetryLater => Ok(retry_later()),
+            SegmentOutcome::NotFound => Err(StatusCode::NOT_FOUND),
+        },
         AssetKind::Preview(render) => match render.ready(expires).await {
             PreviewState::Ready => serve_static(path, mime, expires, request).await,
             PreviewState::Pending => Ok(retry_later()),
@@ -155,6 +174,30 @@ async fn serve_asset(
         }
         AssetKind::Static => serve_static(path, mime, expires, request).await,
     }
+}
+
+fn serve_memory(
+    bytes: Bytes,
+    mime: &'static str,
+    expires: Instant,
+    request: Request,
+) -> Result<Response, StatusCode> {
+    if Instant::now() >= expires {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    let len = bytes.len();
+    let body = if request.method() == Method::HEAD {
+        Body::empty()
+    } else {
+        Body::from(bytes)
+    };
+    let mut response = Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_LENGTH, len)
+        .body(body)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    apply_headers(response.headers_mut(), mime);
+    Ok(response)
 }
 
 pub(super) async fn serve_static(

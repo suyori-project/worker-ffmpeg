@@ -6,6 +6,7 @@ mod assets;
 mod command;
 mod config;
 mod diagnostics;
+mod hls;
 mod http;
 mod inspection;
 mod lifecycle;
@@ -31,6 +32,7 @@ use suyori_contracts::connectrpc::{
     ConnectError, Encodable, RequestContext, Response, ServiceRequest, ServiceResult,
 };
 use suyori_contracts::suyori::common::v1::DeliveryMode::*;
+use suyori_contracts::suyori::common::v1::HardwareAccelKind;
 use suyori_contracts::suyori::plugin::v1::{
     GenerateTrickplayRequest, GenerateTrickplayResponse, GetTransformCapabilitiesRequest,
     GetTransformCapabilitiesResponse, PlanTransformRequest, PlanTransformResponse,
@@ -40,7 +42,7 @@ use suyori_contracts::suyori::plugin::v1::{
     TransformCapabilities,
 };
 use suyori_plugin_sdk::PluginServer;
-use tokio::sync::{Mutex, Semaphore};
+use tokio::sync::{Mutex, OnceCell, Semaphore};
 
 use crate::command::available_encoders;
 use crate::source::Upstream;
@@ -53,7 +55,10 @@ struct Inner {
     manifest: PluginManifest,
     key: [u8; 32],
     slots: Arc<Semaphore>,
+    preview_slots: Arc<Semaphore>,
     probes: Semaphore,
+    tools_cache: OnceCell<bool>,
+    encoders_cache: OnceCell<Vec<HardwareAccelKind>>,
     probe_cache: probe_cache::ProbeCache,
     metrics: metrics::Metrics,
     sessions: Mutex<HashMap<String, session::Session>>,
@@ -71,25 +76,48 @@ impl WorkerFfmpegPlugin {
     pub fn try_new(config: WorkerFfmpegConfig) -> Result<Self, WorkerFfmpegError> {
         config.validate()?;
         config.warn_if_low_output_budget();
-        let slots = Arc::new(Semaphore::new(config.max_concurrent_sessions as usize));
+        let cap = config.max_concurrent_sessions as usize;
+        let slots = Arc::new(Semaphore::new(cap));
+        let preview_slots = Arc::new(Semaphore::new(cap));
         Ok(Self {
             inner: Arc::new(Inner {
-                probes: Semaphore::new(config.max_concurrent_sessions as usize),
+                probes: Semaphore::new(cap),
+                tools_cache: OnceCell::new(),
+                encoders_cache: OnceCell::new(),
                 probe_cache: probe_cache::ProbeCache::default(),
                 metrics: metrics::Metrics::default(),
                 config,
                 manifest: lifecycle::build_manifest()?,
                 key: rand::random(),
                 slots,
+                preview_slots,
                 sessions: Mutex::new(HashMap::new()),
                 reaper: OnceLock::new(),
             }),
         })
     }
 
-    /// Number of reserved slots, including starts in progress.
+    /// Number of active transform compute permits, excluding previews and idle cached sessions.
     pub fn active_session_count(&self) -> usize {
         self.inner.config.max_concurrent_sessions as usize - self.inner.slots.available_permits()
+    }
+
+    /// Cached check for whether `ffmpeg` and `ffprobe` binaries are executable.
+    pub(crate) async fn tools_available(&self) -> bool {
+        *self
+            .inner
+            .tools_cache
+            .get_or_init(|| async { lifecycle::tools_available(&self.inner.config).await })
+            .await
+    }
+
+    /// Cached probe of usable configured hardware/software H.264 encoders.
+    pub(crate) async fn available_encoders(&self) -> Vec<HardwareAccelKind> {
+        self.inner
+            .encoders_cache
+            .get_or_init(|| async { available_encoders(&self.inner.config).await })
+            .await
+            .clone()
     }
 
     /// Assemble the ConnectRPC service for SDK conformance tests.
@@ -108,6 +136,7 @@ impl WorkerFfmpegPlugin {
     /// Revoke all session URLs, cancel outstanding operations and release files.
     pub async fn shutdown(&self) {
         self.inner.slots.close();
+        self.inner.preview_slots.close();
         self.inner.probes.close();
         let active: Vec<_> = self
             .inner
@@ -155,8 +184,7 @@ impl PlaybackTransformPluginService for WorkerFfmpegPlugin {
         _request: ServiceRequest<'_, GetTransformCapabilitiesRequest>,
     ) -> ServiceResult<impl Encodable<GetTransformCapabilitiesResponse> + Send + use<'a>> {
         let cfg = &self.inner.config;
-        let (hardware, tools) =
-            tokio::join!(available_encoders(cfg), lifecycle::tools_available(cfg));
+        let (hardware, tools) = tokio::join!(self.available_encoders(), self.tools_available());
         let mut modes = vec![
             DELIVERY_MODE_LOSSLESS_REMUX.into(),
             DELIVERY_MODE_AUDIO_TRANSCODE.into(),
@@ -196,7 +224,7 @@ impl PlaybackTransformPluginService for WorkerFfmpegPlugin {
         Upstream::validate(&source, cfg)?;
         let limits = req.limits.into_option().unwrap_or_default();
         let encoders = if limits.allow_video_transcode {
-            available_encoders(cfg).await
+            self.available_encoders().await
         } else {
             vec![]
         };

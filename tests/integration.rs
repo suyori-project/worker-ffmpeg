@@ -191,7 +191,7 @@ fn outputs_match_codec_container_and_client_support() {
     for (v, a, container, expected) in [
         ("h264", "aac", "mp4", Some(OutputFormat::Mp4)),
         ("h264", "aac", "fMP4", Some(OutputFormat::FragmentedMp4)),
-        ("h264", "aac", "hls", Some(OutputFormat::Hls)),
+        ("h264", "aac", "hls", Some(OutputFormat::HlsFmp4)),
         ("hevc", "aac", "hls", Some(OutputFormat::HlsFmp4)),
         ("av1", "opus", "hls", Some(OutputFormat::HlsFmp4)),
         ("av1", "opus", "webm", Some(OutputFormat::Webm)),

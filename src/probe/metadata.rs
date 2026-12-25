@@ -161,7 +161,7 @@ impl Stream {
         }
     }
 
-    pub(super) fn dynamic_range(&self) -> (Option<HdrProfile>, Option<DolbyVisionProfile>) {
+    pub(crate) fn dynamic_range(&self) -> (Option<HdrProfile>, Option<DolbyVisionProfile>) {
         use DolbyVisionProfile::*;
         use HdrProfile::*;
 

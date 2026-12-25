@@ -13,10 +13,7 @@ use suyori_contracts::{
 use tokio::time::timeout;
 use uuid::Uuid;
 
-use crate::{
-    WorkerFfmpegPlugin, lifecycle::tools_available, probe::Probe, session, source::Upstream,
-    trickplay::Settings,
-};
+use crate::{WorkerFfmpegPlugin, probe::Probe, session, source::Upstream, trickplay::Settings};
 
 const MAX_PROBE_SECONDS: u64 = 8;
 const MAX_RENDER_SECONDS: u64 = 120;
@@ -40,7 +37,7 @@ impl WorkerFfmpegPlugin {
         })?;
         let limit = lifetime(expiry, cfg.startup_timeout_secs.min(MAX_PROBE_SECONDS))?;
         timeout(limit, async {
-            if !tools_available(cfg).await {
+            if !self.tools_available().await {
                 return Err(ConnectError::unavailable(
                     "probe failed: media tools unavailable",
                 ));
@@ -77,7 +74,7 @@ impl WorkerFfmpegPlugin {
         let cfg = &self.inner.config;
         let settings = Settings::requested(&req)?;
         let (upstream, expiry) = self.authorize(req.source_stream.as_option())?;
-        let permit = self.reserve_session()?;
+        let permit = self.reserve_preview()?;
         let limit = lifetime(expiry, cfg.startup_timeout_secs.min(MAX_RENDER_SECONDS))?;
         timeout(limit, async {
             let relay = upstream.relay().await?;

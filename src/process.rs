@@ -1,4 +1,6 @@
 //! Supervise FFmpeg and bound progressive session output across all formats.
+pub(crate) mod stderr;
+
 use std::{
     future::Future,
     path::{Path, PathBuf},
@@ -10,6 +12,7 @@ use suyori_contracts::connectrpc::{ConnectError, ErrorCode};
 use tokio::{
     process::Child,
     sync::{
+        OwnedSemaphorePermit,
         oneshot::{self, error::TryRecvError},
         watch,
     },
@@ -21,6 +24,7 @@ use crate::{
     Inner, assets::PendingSubtitles, diagnostics::format_exit_status, progressive::OutputState,
     source::Relay,
 };
+pub(crate) use stderr::StderrRing;
 
 /// Owned handle to a supervised background FFmpeg monitor task.
 /// Stopping or dropping guarantees the underlying child process is signalled and reaped.
@@ -70,10 +74,20 @@ impl Drop for ManagedProcess {
 
 pub(crate) struct Running {
     pub child: Child,
+    pub stderr: StderrRing,
     pub relay: Arc<Relay>,
 }
 
 impl Running {
+    pub fn new(mut child: Child, relay: Arc<Relay>) -> Self {
+        let stderr = StderrRing::spawn(child.stderr.take());
+        Self {
+            child,
+            stderr,
+            relay,
+        }
+    }
+
     pub async fn finished(&mut self, dir: &Path, limit: u64) -> Result<bool, ConnectError> {
         let status = self
             .child
@@ -82,10 +96,18 @@ impl Running {
         if let Some(exit) = status
             && !exit.success()
         {
-            return Err(ConnectError::unavailable(format!(
-                "ffmpeg startup failed: process exited with {}",
-                format_exit_status(exit)
-            )));
+            let detail = self.stderr.drain_sanitized().await;
+            let msg = match detail {
+                Some(tail) => format!(
+                    "ffmpeg startup failed: process exited with {} ({tail})",
+                    format_exit_status(exit)
+                ),
+                None => format!(
+                    "ffmpeg startup failed: process exited with {}",
+                    format_exit_status(exit)
+                ),
+            };
+            return Err(ConnectError::unavailable(msg));
         }
         enforce_budget(dir, limit).await?;
         Ok(status.is_some())
@@ -103,8 +125,10 @@ impl Running {
         id: String,
         state: watch::Sender<OutputState>,
         pending_subtitles: PendingSubtitles,
+        compute_permit: Option<OwnedSemaphorePermit>,
         mut stop_rx: oneshot::Receiver<()>,
     ) {
+        let _permit = compute_permit;
         loop {
             tokio::select! {
                 _ = &mut stop_rx => {
