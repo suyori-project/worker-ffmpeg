@@ -5,12 +5,14 @@
 mod assets;
 mod command;
 mod config;
+mod diagnostics;
 mod http;
 mod inspection;
 mod lifecycle;
 mod metrics;
 mod plan;
 mod probe;
+mod probe_cache;
 mod process;
 mod progressive;
 mod session;
@@ -52,6 +54,7 @@ struct Inner {
     key: [u8; 32],
     slots: Arc<Semaphore>,
     probes: Semaphore,
+    probe_cache: probe_cache::ProbeCache,
     metrics: metrics::Metrics,
     sessions: Mutex<HashMap<String, session::Session>>,
     reaper: OnceLock<()>,
@@ -72,6 +75,7 @@ impl WorkerFfmpegPlugin {
         Ok(Self {
             inner: Arc::new(Inner {
                 probes: Semaphore::new(config.max_concurrent_sessions as usize),
+                probe_cache: probe_cache::ProbeCache::default(),
                 metrics: metrics::Metrics::default(),
                 config,
                 manifest: lifecycle::build_manifest()?,
@@ -126,6 +130,11 @@ impl PlaybackTransformPluginService for WorkerFfmpegPlugin {
         request: ServiceRequest<'_, ProbeMediaRequest>,
     ) -> ServiceResult<impl Encodable<ProbeMediaResponse> + Send + use<'a>> {
         let result = self.inspect(request.to_owned_message()).await;
+        if let Err(ref err) = result {
+            let max = self.inner.config.max_concurrent_sessions;
+            let active_probes = max as usize - self.inner.probes.available_permits();
+            diagnostics::log_probe_rejection(err, active_probes, max);
+        }
         self.inner.metrics.probe.observe(result.is_ok());
         result.map(Response::new)
     }
@@ -211,7 +220,16 @@ impl PlaybackTransformPluginService for WorkerFfmpegPlugin {
         _ctx: RequestContext,
         request: ServiceRequest<'_, StartTransformSessionRequest>,
     ) -> ServiceResult<impl Encodable<StartTransformSessionResponse> + Send + use<'a>> {
-        let result = self.start(request.to_owned_message()).await;
+        let mut diag = diagnostics::StartRejectionContext::default();
+        let result = self.start(request.to_owned_message(), &mut diag).await;
+        if let Err(ref err) = result {
+            diagnostics::log_start_rejection(
+                &diag,
+                err,
+                self.active_session_count(),
+                self.inner.config.max_concurrent_sessions,
+            );
+        }
         self.inner.metrics.start.observe(result.is_ok());
         result.map(Response::new)
     }

@@ -21,9 +21,17 @@ struct Counter(AtomicU64);
 
 impl Counter {
     fn increment(&self) {
+        self.add(1);
+    }
+
+    fn add(&self, amount: u64) {
+        if amount == 0 {
+            return;
+        }
         // Saturate instead of wrapping. These samples never coordinate work.
         let mut current = self.value();
-        while let Some(next) = current.checked_add(1) {
+        loop {
+            let next = current.saturating_add(amount);
             match self
                 .0
                 .compare_exchange_weak(current, next, Relaxed, Relaxed)
@@ -64,6 +72,9 @@ pub(crate) struct Metrics {
     pub lazy_preview: Arc<Outcomes>,
     playback_rejections: Counter,
     probe_rejections: Counter,
+    probe_cache_hits: Counter,
+    probe_cache_misses: Counter,
+    fonts_dropped: Counter,
 }
 
 impl Metrics {
@@ -77,6 +88,18 @@ impl Metrics {
         if error == TryAcquireError::NoPermits {
             self.probe_rejections.increment();
         }
+    }
+
+    pub fn observe_probe_cache(&self, hit: bool) {
+        if hit {
+            self.probe_cache_hits.increment();
+        } else {
+            self.probe_cache_misses.increment();
+        }
+    }
+
+    pub fn dropped_fonts(&self, count: u64) {
+        self.fonts_dropped.add(count);
     }
 
     fn render(&self, limit: usize, playback: usize, probes: usize) -> String {
@@ -93,10 +116,20 @@ impl Metrics {
              # TYPE suyori_worker_capacity_rejections_total counter\n\
              suyori_worker_capacity_rejections_total{{pool=\"playback\"}} {}\n\
              suyori_worker_capacity_rejections_total{{pool=\"probe\"}} {}\n\
+             # HELP suyori_worker_probe_cache_total Probe reuse lookups during transform session startup.\n\
+             # TYPE suyori_worker_probe_cache_total counter\n\
+             suyori_worker_probe_cache_total{{outcome=\"hit\"}} {}\n\
+             suyori_worker_probe_cache_total{{outcome=\"miss\"}} {}\n\
+             # HELP suyori_worker_fonts_dropped_total Embedded font attachments skipped under graceful budget degradation.\n\
+             # TYPE suyori_worker_fonts_dropped_total counter\n\
+             suyori_worker_fonts_dropped_total{{reason=\"budget\"}} {}\n\
              # HELP suyori_worker_operations_total Completed worker calls and on-demand preview jobs by outcome.\n\
              # TYPE suyori_worker_operations_total counter\n",
             self.playback_rejections.value(),
             self.probe_rejections.value(),
+            self.probe_cache_hits.value(),
+            self.probe_cache_misses.value(),
+            self.fonts_dropped.value(),
         );
         for (operation, counts) in [
             ("probe", &self.probe),

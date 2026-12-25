@@ -240,9 +240,9 @@ fn html5_web(client: &ClientCapabilities) -> bool {
             .eq_ignore_ascii_case("html5-video")
 }
 
-/// Check actual video before copying it and before publishing a session.
-/// A single client-wide ceiling cannot express the HTML5 player's AVC limit.
-pub(crate) fn accepts_depth(client: &ClientCapabilities, codec: &str, depth: Option<u32>) -> bool {
+/// Return the effective maximum video bit depth enforced for a client and codec.
+/// Returns `None` when the client specifies no limit.
+pub(crate) fn effective_depth_limit(client: &ClientCapabilities, codec: &str) -> Option<u32> {
     let limit = if html5_web(client) && normalize_codec_name(codec) == "h264" {
         match client.max_bit_depth {
             0 => 8,
@@ -251,7 +251,26 @@ pub(crate) fn accepts_depth(client: &ClientCapabilities, codec: &str, depth: Opt
     } else {
         client.max_bit_depth
     };
-    limit == 0 || depth.is_some_and(|bits| bits <= limit)
+    (limit > 0).then_some(limit)
+}
+
+/// Check actual video before copying it and before publishing a session.
+/// A single client-wide ceiling cannot express the HTML5 player's AVC limit.
+pub(crate) fn accepts_depth(client: &ClientCapabilities, codec: &str, depth: Option<u32>) -> bool {
+    match effective_depth_limit(client, codec) {
+        None => true,
+        Some(limit) => depth.is_some_and(|bits| bits <= limit),
+    }
+}
+
+pub(crate) fn format_depth_limit(client: &ClientCapabilities, codec: &str) -> String {
+    match effective_depth_limit(client, codec) {
+        None => "unlimited".into(),
+        Some(limit) if html5_web(client) && normalize_codec_name(codec) == "h264" => {
+            format!("{limit}-bit (html5-video H.264 limit)")
+        }
+        Some(limit) => format!("{limit}-bit"),
+    }
 }
 
 fn normalized_hdr_profile(raw: suyori_contracts::buffa::EnumValue<HdrProfile>) -> HdrProfile {

@@ -16,7 +16,7 @@ use suyori_plugin_sdk::axum::{
 };
 use tokio::{net::TcpListener, task::JoinHandle};
 
-use crate::WorkerFfmpegConfig;
+use crate::{WorkerFfmpegConfig, probe_cache::ProbeCacheKey};
 
 mod range;
 
@@ -76,6 +76,19 @@ impl Upstream {
             headers.insert(key, value);
         }
         Ok(Self { url, headers })
+    }
+
+    pub(crate) fn probe_cache_key(&self) -> ProbeCacheKey {
+        let headers: Vec<(String, String)> = self
+            .headers
+            .iter()
+            .filter_map(|(k, v)| Some((k.as_str().to_owned(), v.to_str().ok()?.to_owned())))
+            .collect();
+        ProbeCacheKey::compute(
+            &self.url.origin().ascii_serialization(),
+            self.url.path(),
+            &headers,
+        )
     }
 
     fn client() -> Result<Client, ConnectError> {

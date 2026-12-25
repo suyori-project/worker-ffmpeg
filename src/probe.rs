@@ -15,6 +15,7 @@ use tokio::{
 use crate::{
     WorkerFfmpegConfig,
     command::input_args,
+    diagnostics::format_exit_status,
     progressive::{MAX_PROBE_PREFIX_BYTES, ReadyProbe},
 };
 
@@ -30,7 +31,7 @@ const FIELDS: &str = concat!(
     ":chapter=start_time,end_time:chapter_tags=title",
 );
 
-#[derive(Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub(crate) struct Probe {
     pub streams: Vec<Stream>,
     #[serde(default)]
@@ -41,7 +42,7 @@ pub(crate) struct Probe {
     format: Format,
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Debug, Clone, Deserialize, Default)]
 #[serde(default)]
 pub(crate) struct Stream {
     pub index: usize,
@@ -59,7 +60,7 @@ pub(crate) struct Stream {
     pub extradata_size: u64,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub(crate) struct Disposition {
     attached_pic: u32,
@@ -68,7 +69,7 @@ pub(crate) struct Disposition {
     pub hearing_impaired: u32,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 struct SideData {
     side_data_type: String,
@@ -76,7 +77,7 @@ struct SideData {
     dv_bl_signal_compatibility_id: Option<u32>,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub(crate) struct Tags {
     pub language: String,
@@ -84,7 +85,7 @@ pub(crate) struct Tags {
     pub mimetype: String,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 struct Chapter {
     tags: Tags,
@@ -92,14 +93,14 @@ struct Chapter {
     end_time: String,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 struct Format {
     duration: String,
     format_name: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct Packet {
     stream_index: usize,
     size: String,
@@ -216,7 +217,12 @@ impl Probe {
             .stdout(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
-            .map_err(|_| ConnectError::unavailable("cannot start ffprobe"))?;
+            .map_err(|err| {
+                ConnectError::unavailable(format!(
+                    "probe failed: cannot start ffprobe ({})",
+                    err.kind()
+                ))
+            })?;
         let mut stdin = child
             .stdin
             .take()
@@ -242,15 +248,26 @@ impl Probe {
         let (_, read_res) = tokio::join!(write_fut, read_fut);
         let bytes = read_res?;
         if bytes.len() as u64 > MAX_METADATA_BYTES {
-            return Err(ConnectError::resource_exhausted("media metadata too large"));
-        }
-        if !child.wait().await.is_ok_and(|s| s.success()) {
-            return Err(ConnectError::unavailable(
-                "could not read a supported media stream",
+            return Err(ConnectError::resource_exhausted(
+                "probe failed: media metadata exceeded size limit",
             ));
         }
+        match child.wait().await {
+            Ok(status) if status.success() => {}
+            Ok(status) => {
+                return Err(ConnectError::unavailable(format!(
+                    "probe failed: ffprobe exited with {} while reading media stream",
+                    format_exit_status(status)
+                )));
+            }
+            Err(_) => {
+                return Err(ConnectError::unavailable(
+                    "probe failed: unable to wait for ffprobe",
+                ));
+            }
+        }
         let probe: Self = serde_json::from_slice(&bytes)
-            .map_err(|_| ConnectError::data_loss("invalid media metadata"))?;
+            .map_err(|_| ConnectError::data_loss("probe failed: invalid media metadata"))?;
         probe.verify_output_packets()
     }
 
@@ -275,7 +292,12 @@ impl Probe {
             .stdout(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
-            .map_err(|_| ConnectError::unavailable("cannot start ffprobe"))?;
+            .map_err(|err| {
+                ConnectError::unavailable(format!(
+                    "probe failed: cannot start ffprobe ({})",
+                    err.kind()
+                ))
+            })?;
         let mut bytes = Vec::new();
         let pipe = child
             .stdout
@@ -286,15 +308,26 @@ impl Probe {
             .await
             .map_err(|_| ConnectError::unavailable("cannot read media metadata"))?;
         if bytes.len() as u64 > MAX_METADATA_BYTES {
-            return Err(ConnectError::resource_exhausted("media metadata too large"));
-        }
-        if !child.wait().await.is_ok_and(|s| s.success()) {
-            return Err(ConnectError::unavailable(
-                "could not read a supported media stream",
+            return Err(ConnectError::resource_exhausted(
+                "probe failed: media metadata exceeded size limit",
             ));
         }
+        match child.wait().await {
+            Ok(status) if status.success() => {}
+            Ok(status) => {
+                return Err(ConnectError::unavailable(format!(
+                    "probe failed: ffprobe exited with {} while reading media stream",
+                    format_exit_status(status)
+                )));
+            }
+            Err(_) => {
+                return Err(ConnectError::unavailable(
+                    "probe failed: unable to wait for ffprobe",
+                ));
+            }
+        }
         serde_json::from_slice(&bytes)
-            .map_err(|_| ConnectError::data_loss("invalid media metadata"))
+            .map_err(|_| ConnectError::data_loss("probe failed: invalid media metadata"))
     }
 
     pub fn duration(&self, offset: f64) -> Option<f64> {

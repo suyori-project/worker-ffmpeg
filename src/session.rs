@@ -21,7 +21,8 @@ use crate::{
     FfmpegInvocation, Inner, OutputFormat, WorkerFfmpegConfig, WorkerFfmpegPlugin,
     assets::{Extraction, Files},
     command::{available_encoders, session_args},
-    plan::{accepts_depth, is_hdr_profile},
+    diagnostics::StartRejectionContext,
+    plan::{accepts_depth, format_depth_limit, is_hdr_profile},
     plan_transform,
     probe::Probe,
     process::Running,
@@ -146,7 +147,11 @@ impl WorkerFfmpegPlugin {
             .try_acquire_owned()
             .map_err(|error| {
                 self.inner.metrics.rejected_playback(error);
-                ConnectError::resource_exhausted("transform capacity reached")
+                let max = self.inner.config.max_concurrent_sessions;
+                let active = self.active_session_count();
+                ConnectError::resource_exhausted(format!(
+                    "transform capacity reached ({active}/{max} slots in use)"
+                ))
             })
     }
 
@@ -165,6 +170,7 @@ impl WorkerFfmpegPlugin {
     pub(crate) async fn start(
         &self,
         req: StartTransformSessionRequest,
+        diag: &mut StartRejectionContext,
     ) -> Result<StartTransformSessionResponse, ConnectError> {
         if !req.start_position_seconds.is_finite() || req.start_position_seconds < 0.0 {
             return Err(ConnectError::invalid_argument("invalid start position"));
@@ -178,10 +184,15 @@ impl WorkerFfmpegPlugin {
         let permit = self.reserve_session()?;
         timeout(
             Duration::from_secs(cfg.startup_timeout_secs),
-            self.prepare(req, upstream, permit),
+            self.prepare(req, upstream, permit, diag),
         )
         .await
-        .map_err(|_| ConnectError::deadline_exceeded("transform startup timed out"))?
+        .map_err(|_| {
+            ConnectError::deadline_exceeded(format!(
+                "transform startup timed out after {}s",
+                cfg.startup_timeout_secs
+            ))
+        })?
     }
 
     async fn prepare(
@@ -189,19 +200,38 @@ impl WorkerFfmpegPlugin {
         req: StartTransformSessionRequest,
         upstream: Upstream,
         permit: OwnedSemaphorePermit,
+        diag: &mut StartRejectionContext,
     ) -> Result<StartTransformSessionResponse, ConnectError> {
         let cfg = &self.inner.config;
         let client = req
             .client
             .into_option()
             .ok_or_else(|| ConnectError::invalid_argument("client required"))?;
+        diag.client_max_bit_depth = Some(client.max_bit_depth);
+        diag.client_platform = Some(client.platform.clone());
+        diag.client_player_engine = Some(client.player_engine.clone());
         let mut limits = req
             .limits
             .into_option()
             .ok_or_else(|| ConnectError::invalid_argument("limits required"))?;
+        diag.allow_video_transcode = Some(limits.allow_video_transcode);
+        diag.preserve_hdr_metadata = Some(limits.preserve_hdr_metadata);
+        diag.preserve_ass_subtitles = Some(limits.preserve_ass_subtitles);
+        let declared_size = req.source_stream.as_option().map_or(0, |s| s.size_bytes);
+        let cache_key = upstream.probe_cache_key();
+        let cached = self.inner.probe_cache.get(&cache_key, declared_size).await;
+        let cache_hit = cached.is_some();
+        diag.probe_cache_hit = Some(cache_hit);
+        self.inner.metrics.observe_probe_cache(cache_hit);
         let relay = upstream.relay().await?;
-        let input = Probe::source(cfg, relay.port).await?;
+        let input = match cached {
+            Some(probe) => probe,
+            None => Arc::new(Probe::source(cfg, relay.port).await?),
+        };
         let mut media = input.describe()?;
+        let source_depth = input.video()?.bit_depth();
+        diag.source_codec = Some(media.video_codec.clone());
+        diag.source_bit_depth = source_depth;
         if let Some(hdr) = req
             .source_stream
             .as_option()
@@ -211,13 +241,18 @@ impl WorkerFfmpegPlugin {
             // Never silently demote an HDR hint when a container omits transfer tags.
             media.hdr_profile = hdr.into();
         }
-        if !accepts_depth(&client, &media.video_codec, input.video()?.bit_depth()) {
+        if !accepts_depth(&client, &media.video_codec, source_depth) {
             limits.allow_lossless_remux = false;
             limits.allow_audio_transcode = false;
             if !limits.allow_video_transcode {
-                return Err(ConnectError::failed_precondition(
-                    "video copy cannot meet the client bit-depth limit",
-                ));
+                let depth_label = source_depth
+                    .map(|d| format!("{d}-bit"))
+                    .unwrap_or_else(|| "unknown bit-depth".into());
+                return Err(ConnectError::failed_precondition(format!(
+                    "video policy rejected: {depth_label} {} exceeds client bit-depth limit ({}) with allow_video_transcode=false",
+                    media.video_codec,
+                    format_depth_limit(&client, &media.video_codec),
+                )));
             }
         }
         if client.max_audio_channels > 0 && input.audio()?.channels > client.max_audio_channels {
@@ -229,10 +264,23 @@ impl WorkerFfmpegPlugin {
             vec![]
         };
         let plan = plan_transform(&media, &client, &limits, &encoders);
-        let format = plan
-            .output
-            .ok_or_else(|| ConnectError::failed_precondition(plan.reason))?;
-        let extraction = Extraction::plan(&input, &client, format, limits.preserve_ass_subtitles)?;
+        diag.planned_mode = Some(plan.planned_mode);
+        let format = plan.output.ok_or_else(|| {
+            ConnectError::failed_precondition(format!(
+                "video/audio policy rejected: {}",
+                plan.reason
+            ))
+        })?;
+        let extraction = Extraction::plan(
+            &input,
+            &client,
+            format,
+            limits.preserve_ass_subtitles,
+            &cfg.font_budget(),
+        )?;
+        self.inner
+            .metrics
+            .dropped_fonts(extraction.degraded_fonts());
 
         let dir = scratch(cfg).await?;
         let spec = FfmpegInvocation {
@@ -256,7 +304,12 @@ impl WorkerFfmpegPlugin {
             .stderr(Stdio::null())
             .kill_on_drop(true)
             .spawn()
-            .map_err(|_| ConnectError::unavailable("cannot start ffmpeg"))?;
+            .map_err(|err| {
+                ConnectError::unavailable(format!(
+                    "ffmpeg startup failed: cannot execute ffmpeg ({})",
+                    err.kind()
+                ))
+            })?;
         let mut process = Running {
             child,
             relay: Arc::new(relay),
@@ -279,9 +332,9 @@ impl WorkerFfmpegPlugin {
             }
 
             let path = dir.path().join(format.filename());
-            let file = tokio::fs::metadata(&path)
-                .await
-                .map_err(|_| ConnectError::data_loss("no output produced"))?;
+            let file = tokio::fs::metadata(&path).await.map_err(|_| {
+                ConnectError::data_loss("ffmpeg startup failed: no output produced")
+            })?;
             let produced = match &ready_probe {
                 Some(target) => Probe::output_ready(cfg, target).await?,
                 None => match format {
@@ -303,17 +356,23 @@ impl WorkerFfmpegPlugin {
                 },
             };
             let output = produced.describe()?;
-            if !accepts_depth(&client, &output.video_codec, produced.video()?.bit_depth()) {
-                return Err(ConnectError::failed_precondition(
-                    "cannot verify output within the client bit-depth limit",
-                ));
+            let output_depth = produced.video()?.bit_depth();
+            if !accepts_depth(&client, &output.video_codec, output_depth) {
+                let depth_label = output_depth
+                    .map(|d| format!("{d}-bit"))
+                    .unwrap_or_else(|| "unknown bit-depth".into());
+                return Err(ConnectError::failed_precondition(format!(
+                    "video policy rejected: output {depth_label} {} exceeds client bit-depth limit ({})",
+                    output.video_codec,
+                    format_depth_limit(&client, &output.video_codec),
+                )));
             }
             if plan.planned_mode != DeliveryMode::DELIVERY_MODE_VIDEO_TRANSCODE
                 && limits.preserve_hdr_metadata
                 && media.hdr_profile != output.hdr_profile
             {
                 return Err(ConnectError::failed_precondition(
-                    "HDR preservation could not be verified",
+                    "video policy rejected: HDR preservation could not be verified on output stream",
                 ));
             }
 

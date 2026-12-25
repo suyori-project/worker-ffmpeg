@@ -26,6 +26,30 @@ pub const RECOMMENDED_MIN_OUTPUT_BYTES: u64 = 1024 * 1024 * 1024;
 pub const MIN_OUTPUT_BYTES: u64 = 1024;
 /// Hard upper bound accepted for `SUYORI_WORKER_MAX_OUTPUT_BYTES` (1 TiB).
 pub const MAX_OUTPUT_BYTES: u64 = 1 << 40;
+/// Default maximum number of embedded font attachments extracted per session.
+pub const DEFAULT_MAX_FONTS: usize = 64;
+/// Hard lower bound accepted for `SUYORI_WORKER_MAX_FONTS`.
+pub const MIN_MAX_FONTS: usize = 1;
+/// Hard upper bound accepted for `SUYORI_WORKER_MAX_FONTS`.
+pub const MAX_FONTS_LIMIT: usize = 256;
+/// Default maximum size of a single embedded font attachment (16 MiB).
+pub const DEFAULT_MAX_FONT_BYTES: u64 = 16 * 1024 * 1024;
+/// Minimum valid embedded font attachment size in bytes (TTF/OTF header floor).
+pub const MIN_FONT_BYTES: u64 = 12;
+/// Hard upper bound accepted for `SUYORI_WORKER_MAX_FONT_BYTES` (64 MiB).
+pub const MAX_FONT_BYTES_LIMIT: u64 = 64 * 1024 * 1024;
+/// Default maximum total embedded font bytes extracted per session (128 MiB).
+pub const DEFAULT_MAX_FONT_TOTAL_BYTES: u64 = 128 * 1024 * 1024;
+/// Hard upper bound accepted for `SUYORI_WORKER_MAX_FONT_TOTAL_BYTES` (512 MiB).
+pub const MAX_FONT_TOTAL_BYTES_LIMIT: u64 = 512 * 1024 * 1024;
+
+/// Active per-session embedded font attachment extraction budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FontBudget {
+    pub max_fonts: usize,
+    pub max_font_bytes: u64,
+    pub max_font_total_bytes: u64,
+}
 
 /// Invalid operator configuration. Never includes URLs supplied by clients.
 #[derive(Debug, Error)]
@@ -63,6 +87,12 @@ pub struct WorkerFfmpegConfig {
     pub startup_timeout_secs: u64,
     /// Per-session ceiling for temporary output bytes.
     pub max_output_bytes: u64,
+    /// Maximum number of embedded font attachments retained per session.
+    pub max_fonts: usize,
+    /// Maximum byte size of any single embedded font attachment.
+    pub max_font_bytes: u64,
+    /// Maximum total bytes across all embedded font attachments per session.
+    pub max_font_total_bytes: u64,
 }
 
 impl Default for WorkerFfmpegConfig {
@@ -79,6 +109,9 @@ impl Default for WorkerFfmpegConfig {
             session_ttl_secs: 14400,
             startup_timeout_secs: 120,
             max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
+            max_fonts: DEFAULT_MAX_FONTS,
+            max_font_bytes: DEFAULT_MAX_FONT_BYTES,
+            max_font_total_bytes: DEFAULT_MAX_FONT_TOTAL_BYTES,
         }
     }
 }
@@ -128,12 +161,22 @@ impl WorkerFfmpegConfig {
                 "SUYORI_WORKER_MAX_OUTPUT_BYTES",
                 &mut config.max_output_bytes,
             ),
+            ("SUYORI_WORKER_MAX_FONT_BYTES", &mut config.max_font_bytes),
+            (
+                "SUYORI_WORKER_MAX_FONT_TOTAL_BYTES",
+                &mut config.max_font_total_bytes,
+            ),
         ] {
             if let Ok(value) = env::var(name) {
                 *dest = value
                     .parse()
                     .map_err(|_| Config(format!("invalid {name}")))?;
             }
+        }
+        if let Ok(value) = env::var("SUYORI_WORKER_MAX_FONTS") {
+            config.max_fonts = value
+                .parse()
+                .map_err(|_| Config("invalid SUYORI_WORKER_MAX_FONTS".into()))?;
         }
         if env::var_os("SUYORI_WORKER_SPAWN_PROCESSES").is_some() {
             return Err(Config(
@@ -165,6 +208,13 @@ impl WorkerFfmpegConfig {
                 "session, startup or scratch limits out of range".into(),
             ));
         }
+        if !(MIN_MAX_FONTS..=MAX_FONTS_LIMIT).contains(&self.max_fonts)
+            || !(MIN_FONT_BYTES..=MAX_FONT_BYTES_LIMIT).contains(&self.max_font_bytes)
+            || !(MIN_FONT_BYTES..=MAX_FONT_TOTAL_BYTES_LIMIT).contains(&self.max_font_total_bytes)
+            || self.max_font_total_bytes < self.max_font_bytes
+        {
+            return Err(Config("font attachment budget limits out of range".into()));
+        }
         if self.hw_accel.is_empty()
             || self
                 .hw_accel
@@ -191,6 +241,14 @@ impl WorkerFfmpegConfig {
                 recommended_min_bytes = RECOMMENDED_MIN_OUTPUT_BYTES,
                 "SUYORI_WORKER_MAX_OUTPUT_BYTES is below recommended 1 GiB minimum; full-length episodes (>= 700 MiB) may terminate prematurely"
             );
+        }
+    }
+
+    pub(crate) fn font_budget(&self) -> FontBudget {
+        FontBudget {
+            max_fonts: self.max_fonts,
+            max_font_bytes: self.max_font_bytes,
+            max_font_total_bytes: self.max_font_total_bytes,
         }
     }
 
@@ -307,5 +365,44 @@ mod tests {
             ..valid_config()
         };
         assert!(too_high.validate().is_err());
+    }
+
+    #[test]
+    fn font_budget_defaults_and_bounds_are_validated() {
+        let cfg = valid_config();
+        assert_eq!(cfg.max_fonts, 64);
+        assert_eq!(cfg.max_font_bytes, 16 * 1024 * 1024);
+        assert_eq!(cfg.max_font_total_bytes, 128 * 1024 * 1024);
+        assert!(cfg.validate().is_ok());
+
+        for bad in [
+            WorkerFfmpegConfig {
+                max_fonts: 0,
+                ..valid_config()
+            },
+            WorkerFfmpegConfig {
+                max_fonts: MAX_FONTS_LIMIT + 1,
+                ..valid_config()
+            },
+            WorkerFfmpegConfig {
+                max_font_bytes: MIN_FONT_BYTES - 1,
+                ..valid_config()
+            },
+            WorkerFfmpegConfig {
+                max_font_bytes: MAX_FONT_BYTES_LIMIT + 1,
+                ..valid_config()
+            },
+            WorkerFfmpegConfig {
+                max_font_total_bytes: MAX_FONT_TOTAL_BYTES_LIMIT + 1,
+                ..valid_config()
+            },
+            WorkerFfmpegConfig {
+                max_font_bytes: 32 * 1024 * 1024,
+                max_font_total_bytes: 16 * 1024 * 1024,
+                ..valid_config()
+            },
+        ] {
+            assert!(bad.validate().is_err(), "expected invalid config: {bad:?}");
+        }
     }
 }

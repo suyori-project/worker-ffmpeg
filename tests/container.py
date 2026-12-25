@@ -18,6 +18,7 @@ import compatibility
 import inspection
 import metrics
 import progressive
+import reliability
 
 ENGINE = os.environ.get("CONTAINER_ENGINE", "docker")
 IMAGE = sys.argv[1] if len(sys.argv) > 1 else "suyori-worker:test"
@@ -130,7 +131,7 @@ class Stack:
         self.base = f"http://127.0.0.1:{self.port}"
 
     @contextlib.contextmanager
-    def containers(self, path, *, output_budget=8 << 30, session_ttl=15):
+    def containers(self, path, *, output_budget=8 << 30, session_ttl=15, extra_env=None):
         engine("network", "create", self.network)
         try:
             engine("run", "-d", "--name", self.origin,
@@ -145,7 +146,8 @@ class Stack:
                    "-e", "SUYORI_MEDIA_RELAY_ORIGIN=http://media-relay:8080",
                    "-e", "SUYORI_WORKER_MAX_SESSIONS=1",
                    "-e", f"SUYORI_WORKER_MAX_OUTPUT_BYTES={output_budget}",
-                   "-e", f"SUYORI_WORKER_SESSION_TTL_SECS={session_ttl}", IMAGE)
+                   "-e", f"SUYORI_WORKER_SESSION_TTL_SECS={session_ttl}",
+                   *(extra_env or []), IMAGE)
             self.ready()
             yield
         finally:
@@ -381,6 +383,7 @@ def main():
         with stack.containers(Path(tmp)):
             metrics.check(stack, fetch)
             inspection.check(stack, Path(tmp), Path(out), engine, fetch, SCRATCH)
+            reliability.check_probe_reuse_and_logs(stack, fetch)
             os.environ["WORKER_FIXTURE_ENDPOINT"] = stack.base
             run("cargo", "run", "--locked", "--example", "conformance")
             stack.empty()
@@ -420,6 +423,8 @@ def main():
             print("PASS MP4 output budget warning, enforcement and temporary directory cleanup")
             inspection.scratch_failure(stack)
             metrics.output_limit(stack, fetch)
+        with stack.containers(Path(tmp), extra_env=["-e", "SUYORI_WORKER_MAX_FONTS=1"]):
+            reliability.check_font_budget_and_sanitized_logs(stack, engine, fetch)
 
 
 if __name__ == "__main__":
