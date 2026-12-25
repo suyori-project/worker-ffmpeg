@@ -115,8 +115,8 @@ impl VodPlaylist {
             return 0;
         }
         let mut chosen = 0usize;
-        for idx in 0..count {
-            if self.boundaries[idx] <= pos_secs + 1e-6 {
+        for (idx, &boundary) in self.boundaries.iter().enumerate().take(count) {
+            if boundary <= pos_secs + 1e-6 {
                 chosen = idx;
             } else {
                 break;

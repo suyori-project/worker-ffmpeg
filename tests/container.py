@@ -218,15 +218,19 @@ def files(stack, dest):
         result = stack.start(source)
         assert result["activeMode"] == "DELIVERY_MODE_" + expected
         url = result["playlistOrStreamUrl"]
-        # Completed short transforms release compute permits while remaining cached & servable.
-        second = stack.start(source)
-        stack.rpc("StopTransformSession", {"transformSessionId": second["transformSessionId"]})
         fetch(url.rsplit("/", 2)[0] + "/invalid/stream.mp4", status=404)
         fetch(url.rsplit("/", 1)[0] + "/source.mkv", status=404)
         headers, body = fetch(url)
         assert headers["Content-Type"] == "video/mp4"
         compatibility.check_mp4_header(fetch, url)
         assert fetch(url, method="HEAD")[0]["Content-Length"] == str(len(body))
+        # Once FFmpeg finishes, its compute permit is released while the session stays servable.
+        for _ in range(20):
+            if not stack.rpc("GetTransformCapabilities", {})["capabilities"].get("activeSessions", 0):
+                break
+            time.sleep(0.05)
+        second = stack.start(source)
+        stack.rpc("StopTransformSession", {"transformSessionId": second["transformSessionId"]})
         headers, cut = fetch(url, headers={"Range": "bytes=50-149"}, status=206)
         assert headers["Content-Range"] == f"bytes 50-149/{len(body)}"
         assert cut == body[50:150]
