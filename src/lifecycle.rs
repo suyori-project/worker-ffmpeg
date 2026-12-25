@@ -5,11 +5,7 @@ use suyori_contracts::suyori::plugin::v1::{PluginCategory, PluginManifest};
 use suyori_plugin_sdk::{ConfigValidation, HealthReport, ManifestBuilder, PluginLifecycle};
 use tokio::process::Command;
 
-use crate::{
-    PLUGIN_ID, WorkerFfmpegPlugin,
-    command::{available_encoders, success},
-    config::*,
-};
+use crate::{PLUGIN_ID, WorkerFfmpegPlugin, command::success, config::*};
 
 pub(crate) fn build_manifest() -> Result<PluginManifest, WorkerFfmpegError> {
     ManifestBuilder::new(
@@ -46,13 +42,13 @@ impl PluginLifecycle for WorkerFfmpegPlugin {
         let cfg = &self.inner.config;
         let active = self.active_session_count();
         let max = cfg.max_concurrent_sessions;
-        let report = if !tools_available(cfg).await {
+        let report = if !self.tools_available().await {
             HealthReport::unhealthy("ffmpeg or ffprobe unavailable")
         } else if tokio::fs::create_dir_all(&cfg.work_dir).await.is_err()
             || tempfile::tempfile_in(&cfg.work_dir).is_err()
         {
             HealthReport::unhealthy("scratch directory is not writable")
-        } else if available_encoders(cfg).await.is_empty() {
+        } else if self.available_encoders().await.is_empty() {
             HealthReport::unhealthy("no configured H.264 encoder passed a frame probe")
         } else if active >= max as usize {
             HealthReport::degraded("at maximum concurrent transform capacity")

@@ -1,14 +1,20 @@
 //! Deterministic FFmpeg invocations. No upstream URL or header enters argv.
+mod hls;
+
 use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
 use suyori_contracts::suyori::common::v1::{
-    DeliveryMode::*, HardwareAccelKind, HardwareAccelKind::*,
+    DeliveryMode, DeliveryMode::*, HardwareAccelKind, HardwareAccelKind::*,
 };
 use tokio::process::Command;
 
-use crate::{DEFAULT_HLS_SEGMENT_SECS, OutputFormat, WorkerFfmpegConfig};
+use crate::{
+    DEFAULT_HLS_SEGMENT_SECS, OutputFormat, WorkerFfmpegConfig, plan::normalize_codec_name,
+};
+
+pub(crate) use hls::{HlsRunnerInvocation, hls_runner_args};
 
 /// The loopback relay is the only URL accepted by the subprocess. Do not let
 /// an upstream playlist or a nested resource select another protocol.
@@ -28,7 +34,7 @@ pub struct FfmpegInvocation<'a> {
     /// Port of a worker-owned, session-specific HTTP relay.
     pub input_port: u16,
     /// Policy-selected mode.
-    pub mode: suyori_contracts::suyori::common::v1::DeliveryMode,
+    pub mode: DeliveryMode,
     /// Output format supported by the client.
     pub output: OutputFormat,
     /// A verified hardware encoder or software.
@@ -49,7 +55,7 @@ pub struct FfmpegInvocation<'a> {
     pub output_dir: &'a Path,
 }
 
-fn encoder(
+pub(super) fn encoder(
     kind: HardwareAccelKind,
     device: &str,
     scale: Option<u32>,
@@ -90,25 +96,24 @@ fn encoder(
     (init, args)
 }
 
-/// Whether subtitle sidecars should be extracted in a dedicated `-vn -an`
-/// FFmpeg process decoupled from slow video transcoding.
+/// Always decouple subtitle sidecar extraction across all transform modes so
+/// subtitles extract at network speed from `t=0.0` independent of media seeks.
 pub(crate) fn should_decouple_subtitles(
-    mode: suyori_contracts::suyori::common::v1::DeliveryMode,
+    _mode: DeliveryMode,
     assets: &crate::assets::Extraction,
 ) -> bool {
-    mode == DELIVERY_MODE_VIDEO_TRANSCODE && assets.has_subtitles()
+    assets.has_subtitles()
 }
 
 /// Build shell-free arguments for a validated transform.
 pub fn build_ffmpeg_args(spec: &FfmpegInvocation<'_>) -> Vec<String> {
-    session_args(spec, &crate::assets::Extraction::default())
+    session_args(spec, &crate::assets::Extraction::default(), None)
 }
 
-/// Build shell-free arguments for lightweight subtitle-only sidecar extraction
-/// writing into staged `.part` files before atomic publication.
+/// Build shell-free arguments for lightweight full-episode subtitle-only sidecar
+/// extraction anchored at `t=0.0`, writing into staged `.part` files.
 pub(crate) fn subtitle_args(
     input_port: u16,
-    start_position_seconds: f64,
     output_dir: &Path,
     assets: &crate::assets::Extraction,
 ) -> Vec<String> {
@@ -118,11 +123,10 @@ pub(crate) fn subtitle_args(
         "error".into(),
         "-nostdin".into(),
         "-y".into(),
+        "-vn".into(),
+        "-an".into(),
+        "-dn".into(),
     ];
-    if start_position_seconds > 0.0 {
-        args.extend(["-ss".into(), format!("{start_position_seconds:.3}")]);
-    }
-    args.extend(["-vn".into(), "-an".into(), "-dn".into()]);
     args.extend(input_args(input_port));
     assets.map_subtitles_staged(&mut args, output_dir);
     args
@@ -131,6 +135,7 @@ pub(crate) fn subtitle_args(
 pub(crate) fn session_args(
     spec: &FfmpegInvocation<'_>,
     assets: &crate::assets::Extraction,
+    source_video_codec: Option<&str>,
 ) -> Vec<String> {
     let mut args = vec![
         "-hide_banner".into(),
@@ -172,6 +177,13 @@ pub(crate) fn session_args(
         }
     } else {
         args.extend(["-c:v".into(), "copy".into()]);
+        if matches!(
+            spec.output,
+            OutputFormat::Mp4 | OutputFormat::FragmentedMp4 | OutputFormat::HlsFmp4
+        ) && source_video_codec.is_some_and(|c| normalize_codec_name(c) == "hevc")
+        {
+            args.extend(["-tag:v".into(), "hvc1".into()]);
+        }
     }
 
     if spec.mode == DELIVERY_MODE_LOSSLESS_REMUX {
@@ -223,8 +235,6 @@ pub(crate) fn session_args(
             if video {
                 args.extend(["-force_key_frames".into(), "expr:gte(t,n_forced*2)".into()]);
             }
-            // Emit fragmented MP4 progressively so clients can begin playback
-            // on the first keyframe fragment without waiting for full completion.
             args.extend(
                 [
                     "-map_chapters",
@@ -254,7 +264,7 @@ pub(crate) fn session_args(
                 "-hls_playlist_type".into(),
                 "event".into(),
                 "-hls_flags".into(),
-                "temp_file".into(),
+                "independent_segments+temp_file".into(),
             ]);
             if spec.output == OutputFormat::HlsFmp4 {
                 args.extend([
@@ -330,7 +340,7 @@ pub(crate) async fn success(command: &mut Command) -> bool {
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .status();
-    matches!(tokio::time::timeout(Duration::from_secs(4),status).await,Ok(Ok(result)) if result.success())
+    matches!(tokio::time::timeout(Duration::from_secs(4), status).await, Ok(Ok(result)) if result.success())
 }
 
 #[cfg(test)]

@@ -9,7 +9,7 @@ from urllib.parse import urljoin
 import inspection
 
 
-POOLS = ("playback", "probe")
+POOLS = ("playback", "preview", "probe")
 OPERATIONS = ("probe", "preview", "start", "stop", "lazy_preview")
 POOL_LABELS = {f'pool="{pool}"': pool for pool in POOLS}
 CALL_LABELS = {f'operation="{op}",outcome="{outcome}"': (op, outcome)
@@ -53,7 +53,7 @@ def scrape(stack, fetch, *, lint=False):
 
 def reset(stack, fetch):
     snapshot = scrape(stack, fetch, lint=True)
-    assert snapshot.pop("slots") == {"playback": 1, "probe": 1}
+    assert snapshot.pop("slots") == {"playback": 1, "preview": 1, "probe": 1}
     assert all(value == 0 for family in snapshot.values() for value in family.values())
 
 
@@ -69,8 +69,13 @@ def check(stack, fetch):
     assert stack.rpc("ProbeMedia", inspection.request())["container"] == "mkv"
     preview = stack.rpc("GenerateTrickplay", inspection.request())
     private_asset(preview["trickplay"]["vttUrl"], fetch)
-    stack.start(code="resource_exhausted")
+    # Preview occupies only the isolated preview pool, never playback.
+    assert scrape(stack, fetch)["slots_in_use"] == {"playback": 0, "preview": 1, "probe": 0}
     stack.rpc("GenerateTrickplay", inspection.request(), "resource_exhausted")
+
+    # Start an actively running throttled transform alongside the preview.
+    active = stack.start("throttled-prog-remux.mkv", container="mp4")
+    stack.start(code="resource_exhausted")
     with ThreadPoolExecutor(max_workers=1) as pool:
         pending = pool.submit(stack.rpc, "ProbeMedia",
                               inspection.request("slow", expiresAt=inspection.expiry(3)),
@@ -81,10 +86,10 @@ def check(stack, fetch):
             if busy["slots_in_use"]["probe"]:
                 break
             time.sleep(0.05)
-        assert busy["slots_in_use"] == {"playback": 1, "probe": 1}
+        assert busy["slots_in_use"] == {"playback": 1, "preview": 1, "probe": 1}
         stack.rpc("ProbeMedia", inspection.request(), "resource_exhausted")
         pending.result()
-    assert scrape(stack, fetch)["slots_in_use"] == {"playback": 1, "probe": 0}
+    stack.rpc("StopTransformSession", {"transformSessionId": active["transformSessionId"]})
     stack.rpc("StopTransformSession", {"transformSessionId": preview["transformSessionId"]})
     stack.rpc("StopTransformSession", {}, "invalid_argument")
     stack.start("invalid.mkv", code="unavailable")
@@ -93,25 +98,24 @@ def check(stack, fetch):
     result = stack.start()
     private_asset(result["playlistOrStreamUrl"], fetch)
     sheet = result["trickplay"]
-    assert scrape(stack, fetch)["slots_in_use"] == {"playback": 1, "probe": 0}
     with ThreadPoolExecutor(max_workers=2) as pool:
         list(pool.map(fetch, [sheet["vttUrl"], sheet["spriteUrls"][0]]))
     private_asset(sheet["vttUrl"], fetch)
     stack.stop(result)  # Two successful idempotent stop calls.
     done = scrape(stack, fetch, lint=True)
-    assert done["slots_in_use"] == {"playback": 0, "probe": 0}
-    assert done["capacity_rejections_total"] == {"playback": 2, "probe": 1}
-    assert done["probe_cache_total"] == {"hit": 0, "miss": 2}
+    assert done["slots_in_use"] == {"playback": 0, "preview": 0, "probe": 0}
+    assert done["capacity_rejections_total"] == {"playback": 1, "preview": 1, "probe": 1}
+    assert done["probe_cache_total"] == {"hit": 0, "miss": 3}
     assert done["fonts_dropped_total"] == {"budget": 0}
     assert done["operations_total"] == {
         ("probe", "success"): 1, ("probe", "failure"): 2,
         ("preview", "success"): 1, ("preview", "failure"): 1,
-        ("start", "success"): 1, ("start", "failure"): 2,
-        ("stop", "success"): 3, ("stop", "failure"): 1,
+        ("start", "success"): 2, ("start", "failure"): 2,
+        ("stop", "success"): 4, ("stop", "failure"): 1,
         ("lazy_preview", "success"): 1, ("lazy_preview", "failure"): 0,
     }
     assert scrape(stack, fetch) == done
-    print("PASS fixed Prometheus series, simultaneous pool usage, rejections, outcomes and asset isolation")
+    print("PASS fixed Prometheus series, isolated playback/preview/probe pools, rejections, outcomes and asset isolation")
 
 
 def output_limit(stack, fetch):
@@ -120,4 +124,6 @@ def output_limit(stack, fetch):
     snapshot = scrape(stack, fetch)
     assert snapshot["operations_total"][("preview", "failure")] == 1
     assert snapshot["capacity_rejections_total"]["playback"] == 0
+    assert snapshot["capacity_rejections_total"]["preview"] == 0
     assert snapshot["slots_in_use"]["playback"] == 0
+    assert snapshot["slots_in_use"]["preview"] == 0

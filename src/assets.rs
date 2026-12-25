@@ -224,6 +224,9 @@ impl Extraction {
             let (ext, mime) = match &prefix[..4] {
                 b"OTTO" => ("otf", "font/otf"),
                 b"\x00\x01\x00\x00" | b"true" => ("ttf", "font/ttf"),
+                b"ttcf" => ("ttc", "font/collection"),
+                b"wOFF" => ("woff", "font/woff"),
+                b"wOF2" => ("woff2", "font/woff2"),
                 _ => {
                     return Err(ConnectError::data_loss(
                         "malformed font attachment: unsupported signature",
@@ -352,16 +355,27 @@ async fn validate_subtitle(path: &Path, format: &str) -> Result<(), ConnectError
 
 pub(crate) fn is_font(s: &Stream) -> bool {
     s.codec_type == "attachment"
-        && (matches!(s.codec_name.as_str(), "ttf" | "otf")
-            || matches!(
-                s.tags.mimetype.to_ascii_lowercase().as_str(),
-                "application/x-truetype-font"
-                    | "application/vnd.ms-opentype"
-                    | "application/x-font-ttf"
-                    | "application/x-font-otf"
-                    | "font/ttf"
-                    | "font/otf"
-            ))
+        && (matches!(
+            s.codec_name.as_str(),
+            "ttf" | "otf" | "ttc" | "woff" | "woff2"
+        ) || matches!(
+            s.tags.mimetype.to_ascii_lowercase().as_str(),
+            "application/x-truetype-font"
+                | "application/vnd.ms-opentype"
+                | "application/x-font-ttf"
+                | "application/x-font-otf"
+                | "application/x-font-truetype"
+                | "application/x-font-opentype"
+                | "application/font-sfnt"
+                | "application/font-woff"
+                | "application/font-woff2"
+                | "font/ttf"
+                | "font/otf"
+                | "font/collection"
+                | "font/sfnt"
+                | "font/woff"
+                | "font/woff2"
+        ))
 }
 
 async fn inspect(path: &Path) -> Result<(u64, [u8; 6]), ConnectError> {

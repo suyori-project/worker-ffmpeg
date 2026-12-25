@@ -20,7 +20,7 @@ pub enum OutputFormat {
     Webm,
     /// Progressive HLS with MPEG-TS segments (H.264 + AAC).
     Hls,
-    /// Progressive HLS with fragmented MP4 segments (HEVC/AV1/VP9/H.264).
+    /// Dynamic VOD HLS with fragmented MP4 segments (H.264/HEVC/AV1/VP9).
     HlsFmp4,
 }
 
@@ -180,8 +180,15 @@ fn choose_container(
             .iter()
             .any(|c| c.eq_ignore_ascii_case(name))
     };
-    if mode == DELIVERY_MODE_VIDEO_TRANSCODE && supports("hls") {
-        return Some(OutputFormat::Hls);
+    let fmp4_compatible = matches!(v.as_str(), "h264" | "hevc" | "av1" | "vp9")
+        && matches!(a.as_str(), "aac" | "ac3" | "eac3" | "opus" | "mp3");
+    if supports("hls") {
+        if fmp4_compatible {
+            return Some(OutputFormat::HlsFmp4);
+        }
+        if mode == DELIVERY_MODE_VIDEO_TRANSCODE {
+            return Some(OutputFormat::HlsFmp4);
+        }
     }
     let matroska = supports("mkv") || supports("matroska");
     if matroska && !html5_web(client) {
@@ -193,9 +200,7 @@ fn choose_container(
     {
         return Some(OutputFormat::Webm);
     }
-    if matches!(v.as_str(), "h264" | "hevc" | "av1" | "vp9")
-        && matches!(a.as_str(), "aac" | "ac3" | "eac3" | "opus" | "mp3")
-    {
+    if fmp4_compatible {
         if supports("mp4") {
             return Some(OutputFormat::Mp4);
         }
@@ -207,16 +212,6 @@ fn choose_container(
     // Use it only when no compatible WebM or MP4 target is available.
     if matroska && matches!(v.as_str(), "vp9" | "av1") && a == "opus" {
         return Some(OutputFormat::Matroska);
-    }
-    if supports("hls") {
-        if v == "h264" && a == "aac" {
-            return Some(OutputFormat::Hls);
-        }
-        if matches!(v.as_str(), "h264" | "hevc" | "av1" | "vp9")
-            && matches!(a.as_str(), "aac" | "ac3" | "eac3" | "opus" | "mp3")
-        {
-            return Some(OutputFormat::HlsFmp4);
-        }
     }
     None
 }
@@ -291,11 +286,8 @@ pub(crate) fn is_hdr_profile(profile: HdrProfile) -> bool {
 }
 
 fn client_supports_hdr(client: &ClientCapabilities, required: HdrProfile) -> bool {
-    if client.supports_tone_mapping {
+    if required == HdrProfile::HDR_PROFILE_SDR || client.supports_tone_mapping {
         return true;
-    }
-    if client.hdr_profiles.is_empty() {
-        return required == HdrProfile::HDR_PROFILE_SDR;
     }
     client
         .hdr_profiles
@@ -333,76 +325,4 @@ pub(crate) fn normalize_codec_name(raw: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn web() -> ClientCapabilities {
-        ClientCapabilities {
-            platform: " Web ".into(),
-            player_engine: " HTML5-Video ".into(),
-            direct_containers: vec!["mkv".into(), "mp4".into(), "webm".into()],
-            video_codecs: vec!["avc1".into(), "hvc1".into(), "vp9".into(), "av01".into()],
-            audio_codecs: vec!["aac".into(), "opus".into()],
-            subtitle_formats: vec!["ass".into()],
-            max_bit_depth: 10,
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn web_remux_prefers_playable_targets_and_limits_matroska_fallback() {
-        let mut client = web();
-        let mode = DELIVERY_MODE_LOSSLESS_REMUX;
-        for codec in ["vp9", "av01"] {
-            assert_eq!(
-                choose_container(&client, codec, "opus", mode),
-                Some(OutputFormat::Webm)
-            );
-        }
-        for codec in ["avc", "hvc1"] {
-            assert_eq!(
-                choose_container(&client, codec, "aac", mode),
-                Some(OutputFormat::Mp4)
-            );
-        }
-        client.direct_containers = vec!["matroska".into()];
-        for codec in ["vp9", "av1"] {
-            assert_eq!(
-                choose_container(&client, codec, "opus", mode),
-                Some(OutputFormat::Matroska)
-            );
-            assert_eq!(choose_container(&client, codec, "aac", mode), None);
-        }
-        for codec in ["avc1", "hevc", "vp8"] {
-            assert_eq!(choose_container(&client, codec, "opus", mode), None);
-        }
-        client.player_engine = "libmpv".into();
-        client.direct_containers.push("mp4".into());
-        assert_eq!(
-            choose_container(&client, "hevc", "aac", mode),
-            Some(OutputFormat::Matroska)
-        );
-    }
-
-    #[test]
-    fn depth_limits_apply_only_to_the_selected_codec_and_player() {
-        let mut client = web();
-        for codec in ["avc", "avc1", "h264", "x264"] {
-            assert!(!accepts_depth(&client, codec, Some(10)));
-            assert!(accepts_depth(&client, codec, Some(8)));
-        }
-        for codec in ["hevc", "vp9", "av1"] {
-            assert!(accepts_depth(&client, codec, Some(10)));
-            assert!(!accepts_depth(&client, codec, Some(12)));
-            assert!(!accepts_depth(&client, codec, None));
-        }
-        client.max_bit_depth = 0;
-        assert!(accepts_depth(&client, "hevc", None));
-        assert!(!accepts_depth(&client, "h264", Some(10)));
-        client.player_engine = "libmpv".into();
-        assert!(accepts_depth(&client, "h264", Some(10)));
-        client.max_bit_depth = 8;
-        assert!(!accepts_depth(&client, "hevc", Some(10)));
-        assert!(!accepts_depth(&client, "h264", None));
-    }
-}
+mod tests;

@@ -4,7 +4,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use suyori_contracts::connectrpc::ConnectError;
-use suyori_contracts::suyori::common::v1::{ClientCapabilities, DeliveryMode};
+use suyori_contracts::suyori::common::v1::{ClientCapabilities, DeliveryMode, HdrProfile};
 use suyori_contracts::suyori::plugin::v1::{
     MediaStreamDescriptor, SubtitleTrack, TransformPolicyLimits,
 };
@@ -15,7 +15,7 @@ use uuid::Uuid;
 use crate::{
     OutputFormat, WorkerFfmpegPlugin,
     assets::{Extraction, Files, PendingSubtitles},
-    plan::{accepts_depth, format_depth_limit},
+    plan::{accepts_depth, format_depth_limit, is_hdr_profile},
     probe::Probe,
     process::Running,
     progressive::{self, OutputState, ReadyProbe},
@@ -39,6 +39,47 @@ pub(super) struct StartupReady {
     pub decoupled_subtitles: Option<PendingSubtitles>,
 }
 
+/// Validate probed output bit-depth and HDR preservation constraints.
+pub(super) fn verify_output(
+    produced: &Probe,
+    planned_mode: DeliveryMode,
+    media: &MediaStreamDescriptor,
+    probed_source_hdr: Option<HdrProfile>,
+    client: &ClientCapabilities,
+    limits: &TransformPolicyLimits,
+) -> Result<MediaStreamDescriptor, ConnectError> {
+    let mut output = produced.describe()?;
+    let output_video = produced.video()?;
+    let output_depth = output_video.bit_depth();
+    if !accepts_depth(client, &output.video_codec, output_depth) {
+        let depth_label = output_depth
+            .map(|d| format!("{d}-bit"))
+            .unwrap_or_else(|| "unknown bit-depth".into());
+        return Err(ConnectError::failed_precondition(format!(
+            "video policy rejected: output {depth_label} {} exceeds client bit-depth limit ({})",
+            output.video_codec,
+            format_depth_limit(client, &output.video_codec),
+        )));
+    }
+    if planned_mode != DeliveryMode::DELIVERY_MODE_VIDEO_TRANSCODE && limits.preserve_hdr_metadata {
+        let output_probed_hdr = output_video.dynamic_range().0;
+        if probed_source_hdr.is_some_and(is_hdr_profile) {
+            if !output_probed_hdr.is_some_and(is_hdr_profile) {
+                return Err(ConnectError::failed_precondition(
+                    "video policy rejected: HDR preservation could not be verified on output stream",
+                ));
+            }
+        } else if output_probed_hdr.is_none()
+            && media.hdr_profile.as_known().is_some_and(is_hdr_profile)
+        {
+            // Bitstream was copied verbatim (`-c:v copy`) from a container that
+            // omitted transfer tags; keep the caller's HDR hint without failing.
+            output.hdr_profile = media.hdr_profile;
+        }
+    }
+    Ok(output)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn await_ready(
     worker: &WorkerFfmpegPlugin,
@@ -47,6 +88,7 @@ pub(super) async fn await_ready(
     format: OutputFormat,
     planned_mode: DeliveryMode,
     media: &MediaStreamDescriptor,
+    probed_source_hdr: Option<HdrProfile>,
     client: &ClientCapabilities,
     limits: &TransformPolicyLimits,
     extraction: Extraction,
@@ -91,26 +133,14 @@ pub(super) async fn await_ready(
             _ => Probe::output(cfg, &path).await?,
         },
     };
-    let output = produced.describe()?;
-    let output_depth = produced.video()?.bit_depth();
-    if !accepts_depth(client, &output.video_codec, output_depth) {
-        let depth_label = output_depth
-            .map(|d| format!("{d}-bit"))
-            .unwrap_or_else(|| "unknown bit-depth".into());
-        return Err(ConnectError::failed_precondition(format!(
-            "video policy rejected: output {depth_label} {} exceeds client bit-depth limit ({})",
-            output.video_codec,
-            format_depth_limit(client, &output.video_codec),
-        )));
-    }
-    if planned_mode != DeliveryMode::DELIVERY_MODE_VIDEO_TRANSCODE
-        && limits.preserve_hdr_metadata
-        && media.hdr_profile != output.hdr_profile
-    {
-        return Err(ConnectError::failed_precondition(
-            "video policy rejected: HDR preservation could not be verified on output stream",
-        ));
-    }
+    let output = verify_output(
+        &produced,
+        planned_mode,
+        media,
+        probed_source_hdr,
+        client,
+        limits,
+    )?;
 
     let id = Uuid::now_v7().to_string();
     let base = worker.session_url(&id)?;

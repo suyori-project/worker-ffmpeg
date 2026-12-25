@@ -14,8 +14,10 @@ pub const DEFAULT_PUBLIC_BASE_URL: &str = "http://127.0.0.1:8081";
 pub const DEFAULT_MAX_CONCURRENT_SESSIONS: u32 = 4;
 /// Default VA-API device on Linux.
 pub const DEFAULT_VAAPI_DEVICE: &str = "/dev/dri/renderD128";
-/// Target HLS segment duration.
-pub const DEFAULT_HLS_SEGMENT_SECS: u32 = 4;
+/// Target HLS segment duration in seconds.
+pub const DEFAULT_HLS_SEGMENT_SECS: u32 = 6;
+/// Default idle timeout before an inactive session is reaped (5 minutes).
+pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 300;
 /// Default per-session output scratch budget (8 GiB).
 pub const DEFAULT_MAX_OUTPUT_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 /// Recommended minimum per-session output budget for full-length episodes (1 GiB).
@@ -32,16 +34,16 @@ pub const DEFAULT_MAX_FONTS: usize = 64;
 pub const MIN_MAX_FONTS: usize = 1;
 /// Hard upper bound accepted for `SUYORI_WORKER_MAX_FONTS`.
 pub const MAX_FONTS_LIMIT: usize = 256;
-/// Default maximum size of a single embedded font attachment (16 MiB).
-pub const DEFAULT_MAX_FONT_BYTES: u64 = 16 * 1024 * 1024;
-/// Minimum valid embedded font attachment size in bytes (TTF/OTF header floor).
+/// Default maximum size of a single embedded font attachment (32 MiB, CJK-friendly).
+pub const DEFAULT_MAX_FONT_BYTES: u64 = 32 * 1024 * 1024;
+/// Minimum valid embedded font attachment size in bytes (TTF/OTF/TTC header floor).
 pub const MIN_FONT_BYTES: u64 = 12;
-/// Hard upper bound accepted for `SUYORI_WORKER_MAX_FONT_BYTES` (64 MiB).
-pub const MAX_FONT_BYTES_LIMIT: u64 = 64 * 1024 * 1024;
-/// Default maximum total embedded font bytes extracted per session (128 MiB).
-pub const DEFAULT_MAX_FONT_TOTAL_BYTES: u64 = 128 * 1024 * 1024;
-/// Hard upper bound accepted for `SUYORI_WORKER_MAX_FONT_TOTAL_BYTES` (512 MiB).
-pub const MAX_FONT_TOTAL_BYTES_LIMIT: u64 = 512 * 1024 * 1024;
+/// Hard upper bound accepted for `SUYORI_WORKER_MAX_FONT_BYTES` (128 MiB).
+pub const MAX_FONT_BYTES_LIMIT: u64 = 128 * 1024 * 1024;
+/// Default maximum total embedded font bytes extracted per session (256 MiB).
+pub const DEFAULT_MAX_FONT_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
+/// Hard upper bound accepted for `SUYORI_WORKER_MAX_FONT_TOTAL_BYTES` (1 GiB).
+pub const MAX_FONT_TOTAL_BYTES_LIMIT: u64 = 1024 * 1024 * 1024;
 
 /// Active per-session embedded font attachment extraction budget.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,17 +77,19 @@ pub struct WorkerFfmpegConfig {
     pub media_relay_origin: String,
     /// Encoder priority, with `none` permitting software fallback.
     pub hw_accel: Vec<HardwareAccelKind>,
-    /// Maximum number of running and ready sessions.
+    /// Maximum number of active concurrent compute transforms.
     pub max_concurrent_sessions: u32,
     /// Render node for VA-API and QSV.
     pub vaapi_device: String,
     /// Dedicated per-worker scratch area, never shared between replicas.
     pub work_dir: PathBuf,
-    /// Lifetime of a signed session in seconds.
+    /// Hard maximum lifetime of a signed session in seconds.
     pub session_ttl_secs: u64,
+    /// Idle timeout in seconds before an unaccessed session is reaped.
+    pub idle_timeout_secs: u64,
     /// Maximum wait for usable output.
     pub startup_timeout_secs: u64,
-    /// Per-session ceiling for temporary output bytes.
+    /// Per-session ceiling for live temporary output bytes.
     pub max_output_bytes: u64,
     /// Maximum number of embedded font attachments retained per session.
     pub max_fonts: usize,
@@ -107,6 +111,7 @@ impl Default for WorkerFfmpegConfig {
             vaapi_device: DEFAULT_VAAPI_DEVICE.into(),
             work_dir: env::temp_dir().join("suyori-worker-ffmpeg"),
             session_ttl_secs: 14400,
+            idle_timeout_secs: DEFAULT_IDLE_TIMEOUT_SECS,
             startup_timeout_secs: 120,
             max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
             max_fonts: DEFAULT_MAX_FONTS,
@@ -152,6 +157,10 @@ impl WorkerFfmpegConfig {
             (
                 "SUYORI_WORKER_SESSION_TTL_SECS",
                 &mut config.session_ttl_secs,
+            ),
+            (
+                "SUYORI_WORKER_IDLE_TIMEOUT_SECS",
+                &mut config.idle_timeout_secs,
             ),
             (
                 "SUYORI_WORKER_STARTUP_TIMEOUT_SECS",
@@ -201,6 +210,7 @@ impl WorkerFfmpegConfig {
         }
         if !(1..=1024).contains(&self.max_concurrent_sessions)
             || !(1..=604800).contains(&self.session_ttl_secs)
+            || !(1..=604800).contains(&self.idle_timeout_secs)
             || !(1..=3600).contains(&self.startup_timeout_secs)
             || !(MIN_OUTPUT_BYTES..=MAX_OUTPUT_BYTES).contains(&self.max_output_bytes)
         {
@@ -322,87 +332,4 @@ pub fn parse_hw_accel_list(raw: &str) -> Result<Vec<HardwareAccelKind>, WorkerFf
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn valid_config() -> WorkerFfmpegConfig {
-        WorkerFfmpegConfig {
-            media_relay_origin: "http://media-relay:8080".into(),
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn default_output_budget_supports_multi_gib_episodes() {
-        let cfg = valid_config();
-        assert_eq!(cfg.max_output_bytes, 8 * 1024 * 1024 * 1024);
-        assert_eq!(RECOMMENDED_MIN_OUTPUT_BYTES, 1024 * 1024 * 1024);
-        assert!(!cfg.is_output_budget_low());
-        assert!(cfg.validate().is_ok());
-
-        let low = WorkerFfmpegConfig {
-            max_output_bytes: 512 * 1024 * 1024,
-            ..valid_config()
-        };
-        assert!(low.is_output_budget_low());
-        assert!(low.validate().is_ok());
-
-        let min_ok = WorkerFfmpegConfig {
-            max_output_bytes: MIN_OUTPUT_BYTES,
-            ..valid_config()
-        };
-        assert!(min_ok.is_output_budget_low());
-        assert!(min_ok.validate().is_ok());
-
-        let too_low = WorkerFfmpegConfig {
-            max_output_bytes: MIN_OUTPUT_BYTES - 1,
-            ..valid_config()
-        };
-        assert!(too_low.validate().is_err());
-
-        let too_high = WorkerFfmpegConfig {
-            max_output_bytes: MAX_OUTPUT_BYTES + 1,
-            ..valid_config()
-        };
-        assert!(too_high.validate().is_err());
-    }
-
-    #[test]
-    fn font_budget_defaults_and_bounds_are_validated() {
-        let cfg = valid_config();
-        assert_eq!(cfg.max_fonts, 64);
-        assert_eq!(cfg.max_font_bytes, 16 * 1024 * 1024);
-        assert_eq!(cfg.max_font_total_bytes, 128 * 1024 * 1024);
-        assert!(cfg.validate().is_ok());
-
-        for bad in [
-            WorkerFfmpegConfig {
-                max_fonts: 0,
-                ..valid_config()
-            },
-            WorkerFfmpegConfig {
-                max_fonts: MAX_FONTS_LIMIT + 1,
-                ..valid_config()
-            },
-            WorkerFfmpegConfig {
-                max_font_bytes: MIN_FONT_BYTES - 1,
-                ..valid_config()
-            },
-            WorkerFfmpegConfig {
-                max_font_bytes: MAX_FONT_BYTES_LIMIT + 1,
-                ..valid_config()
-            },
-            WorkerFfmpegConfig {
-                max_font_total_bytes: MAX_FONT_TOTAL_BYTES_LIMIT + 1,
-                ..valid_config()
-            },
-            WorkerFfmpegConfig {
-                max_font_bytes: 32 * 1024 * 1024,
-                max_font_total_bytes: 16 * 1024 * 1024,
-                ..valid_config()
-            },
-        ] {
-            assert!(bad.validate().is_err(), "expected invalid config: {bad:?}");
-        }
-    }
-}
+mod tests;

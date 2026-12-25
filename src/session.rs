@@ -1,6 +1,8 @@
-//! A session owns its slot, temporary files and running work. Dropping or
-//! closing an in-flight start or a published session releases all of them.
+//! A session owns its temporary files and running work. Dropping or closing
+//! an in-flight start or a published session releases all of them cleanly.
 mod handle;
+mod hls_start;
+mod progressive_start;
 mod startup;
 pub(crate) use handle::Session;
 
@@ -19,16 +21,13 @@ use tokio::sync::OwnedSemaphorePermit;
 use tokio::time::{sleep, timeout};
 
 use crate::{
-    FfmpegInvocation, Inner, WorkerFfmpegConfig, WorkerFfmpegPlugin,
+    Inner, OutputFormat, WorkerFfmpegConfig, WorkerFfmpegPlugin,
     assets::Extraction,
-    command::{available_encoders, session_args, should_decouple_subtitles, subtitle_args},
     diagnostics::StartRejectionContext,
     plan::{accepts_depth, format_depth_limit, is_hdr_profile},
     plan_transform,
     probe::Probe,
-    process::{ManagedProcess, Running},
     source::Upstream,
-    trickplay::{Preview, Video},
 };
 
 impl WorkerFfmpegPlugin {
@@ -47,17 +46,51 @@ impl WorkerFfmpegPlugin {
             })
     }
 
+    pub(crate) fn reserve_preview(&self) -> Result<OwnedSemaphorePermit, ConnectError> {
+        self.inner
+            .preview_slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|error| {
+                self.inner.metrics.rejected_preview(error);
+                let max = self.inner.config.max_concurrent_sessions;
+                let active = max as usize - self.inner.preview_slots.available_permits();
+                ConnectError::resource_exhausted(format!(
+                    "preview capacity reached ({active}/{max} slots in use)"
+                ))
+            })
+    }
+
     pub(crate) async fn publish(&self, id: String, session: Session) -> Result<(), ConnectError> {
-        let mut sessions = self.inner.sessions.lock().await;
-        if self.inner.slots.is_closed() || session.expires <= Instant::now() {
-            drop(sessions);
-            session.close().await;
-            return Err(ConnectError::unavailable("session no longer available"));
+        let evicted = {
+            let mut sessions = self.inner.sessions.lock().await;
+            if self.inner.slots.is_closed() || session.expires <= Instant::now() {
+                drop(sessions);
+                session.close().await;
+                return Err(ConnectError::unavailable("session no longer available"));
+            }
+            let max_cached = (self.inner.config.max_concurrent_sessions as usize)
+                .saturating_mul(16)
+                .max(64);
+            let evicted = if sessions.len() >= max_cached {
+                sessions
+                    .iter()
+                    .filter(|(_, s)| !s.is_preview_only())
+                    .min_by_key(|(_, s)| s.last_accessed_ms())
+                    .map(|(k, _)| k.clone())
+                    .and_then(|oldest| sessions.remove(&oldest))
+            } else {
+                None
+            };
+            sessions.insert(id, session);
+            self.inner.reaper.get_or_init(|| {
+                tokio::spawn(reap(Arc::downgrade(&self.inner)));
+            });
+            evicted
+        };
+        if let Some(old) = evicted {
+            old.close().await;
         }
-        sessions.insert(id, session);
-        self.inner.reaper.get_or_init(|| {
-            tokio::spawn(reap(Arc::downgrade(&self.inner)));
-        });
         Ok(())
     }
 
@@ -123,7 +156,9 @@ impl WorkerFfmpegPlugin {
             None => Arc::new(Probe::source(cfg, relay.port).await?),
         };
         let mut media = input.describe()?;
-        let source_depth = input.video()?.bit_depth();
+        let source_video = input.video()?;
+        let source_depth = source_video.bit_depth();
+        let probed_source_hdr = source_video.dynamic_range().0;
         diag.source_codec = Some(media.video_codec.clone());
         diag.source_bit_depth = source_depth;
         if let Some(hdr) = req
@@ -153,7 +188,7 @@ impl WorkerFfmpegPlugin {
             limits.allow_lossless_remux = false;
         }
         let encoders = if limits.allow_video_transcode {
-            available_encoders(cfg).await
+            self.available_encoders().await
         } else {
             vec![]
         };
@@ -177,163 +212,55 @@ impl WorkerFfmpegPlugin {
             .dropped_fonts(extraction.degraded_fonts());
 
         let dir = scratch(cfg).await?;
-        let decouple_subtitles = should_decouple_subtitles(plan.planned_mode, &extraction);
-        let spec = FfmpegInvocation {
-            input_port: relay.port,
-            mode: plan.planned_mode,
-            output: format,
-            hw_accel: plan.planned_hw_accel,
-            vaapi_device: &cfg.vaapi_device,
-            max_video_bitrate_kbps: limits.max_video_bitrate_kbps,
-            scale_height: (client.max_height > 0 && media.height > client.max_height)
-                .then_some(client.max_height),
-            tone_map: media.hdr_profile.as_known().is_some_and(is_hdr_profile),
-            max_channels: client.max_audio_channels,
-            start_position_seconds: req.start_position_seconds,
-            output_dir: dir.path(),
-        };
-        let child = spawn_ffmpeg(&cfg.ffmpeg_bin, &session_args(&spec, &extraction), "ffmpeg")?;
-        let mut process = Running {
-            child,
-            relay: relay.clone(),
-        };
-        let mut subtitle_process = if decouple_subtitles {
-            let args = subtitle_args(
-                relay.port,
-                req.start_position_seconds,
-                dir.path(),
-                &extraction,
-            );
-            match spawn_ffmpeg(&cfg.ffmpeg_bin, &args, "ffmpeg subtitle") {
-                Ok(sub_child) => Some(Running {
-                    child: sub_child,
-                    relay: relay.clone(),
-                }),
-                Err(err) => {
-                    process.terminate().await;
-                    return Err(err);
-                }
-            }
-        } else {
-            None
-        };
-
-        let ready = match startup::await_ready(
-            self,
-            &mut process,
-            dir.path(),
+        if format == OutputFormat::HlsFmp4
+            && let Some(total_duration) = input.duration(0.0)
+        {
+            return self
+                .start_hls_vod(
+                    dir,
+                    relay,
+                    input,
+                    total_duration,
+                    req.start_position_seconds,
+                    media,
+                    probed_source_hdr,
+                    client,
+                    limits,
+                    plan,
+                    extraction,
+                    permit,
+                )
+                .await;
+        }
+        self.start_progressive(
+            dir,
+            relay,
+            input,
+            req.start_position_seconds,
+            media,
+            probed_source_hdr,
+            client,
+            limits,
+            plan,
             format,
-            plan.planned_mode,
-            &media,
-            &client,
-            &limits,
             extraction,
-            decouple_subtitles,
+            permit,
         )
         .await
-        {
-            Ok(ready) => ready,
-            Err(err) => {
-                process.terminate().await;
-                if let Some(mut sub) = subtitle_process {
-                    sub.terminate().await;
-                }
-                return Err(err);
-            }
-        };
-
-        let chapters = input.chapters(req.start_position_seconds);
-        let lifetime = Duration::from_secs(cfg.session_ttl_secs);
-        let mut output = ready.output;
-        output.session_id = ready.id.clone();
-        output.stream_url = ready.url.clone();
-        output.delivery_mode = plan.planned_mode.into();
-        output.container = format.container().into();
-        output.supports_byte_range = !ready.running && !format.is_hls();
-        if output.supports_byte_range {
-            output.size_bytes = ready.file.len();
-        }
-        output.expires_at = Some(Timestamp {
-            seconds: (SystemTime::now() + lifetime)
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs() as i64,
-            ..Default::default()
-        })
-        .into();
-
-        let mut session = Session::new(
-            dir,
-            Instant::now() + lifetime,
-            permit,
-            format,
-            ready.output_state,
-            ready.subtitle_state,
-            ready.files,
-            ready.pending_files,
-        );
-        let trickplay = input.duration(req.start_position_seconds).map(|duration| {
-            let video = Video::Transformed {
-                path: session.dir.path().join(format.filename()),
-                live: ready.running.then(|| Arc::downgrade(&process.relay)),
-                offset: req.start_position_seconds,
-            };
-            let (preview, sheet, task) = Preview::new(
-                cfg,
-                duration,
-                &ready.base,
-                session.dir.path(),
-                video,
-                self.inner.metrics.lazy_preview.clone(),
-            );
-            session.preview = Some(preview);
-            session.push_task(task);
-            sheet
-        });
-        if let Some(tx) = ready.state_tx {
-            let owner = Arc::downgrade(&self.inner);
-            let session_id = ready.id.clone();
-            let coupled_subtitles = ready.coupled_subtitles;
-            session.push_monitor(ManagedProcess::spawn(move |stop_rx| {
-                process.monitor(owner, session_id, tx, coupled_subtitles, stop_rx)
-            }));
-        }
-        if let (Some(sub_proc), Some(sub_tx), Some(sub_pending)) = (
-            subtitle_process.take(),
-            ready.subtitle_tx,
-            ready.decoupled_subtitles,
-        ) {
-            let owner = Arc::downgrade(&self.inner);
-            let session_id = ready.id.clone();
-            let dir_path = session.dir.path().to_owned();
-            let max_output_bytes = cfg.max_output_bytes;
-            session.push_monitor(ManagedProcess::spawn(move |stop_rx| {
-                sub_proc.monitor_subtitles(
-                    owner,
-                    session_id,
-                    dir_path,
-                    max_output_bytes,
-                    sub_tx,
-                    sub_pending,
-                    stop_rx,
-                )
-            }));
-        }
-        self.publish(ready.id.clone(), session).await?;
-        Ok(StartTransformSessionResponse {
-            transform_session_id: ready.id,
-            active_mode: plan.planned_mode.into(),
-            playlist_or_stream_url: ready.url,
-            output_stream: Some(output).into(),
-            embedded_subtitles: ready.embedded_subtitles,
-            chapters,
-            trickplay: trickplay.into(),
-            ..Default::default()
-        })
     }
 }
 
-fn spawn_ffmpeg(
+pub(super) fn expiry_timestamp(lifetime: Duration) -> Timestamp {
+    Timestamp {
+        seconds: (SystemTime::now() + lifetime)
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64,
+        ..Default::default()
+    }
+}
+
+pub(super) fn spawn_ffmpeg(
     bin: &str,
     args: &[String],
     label: &str,
@@ -342,7 +269,7 @@ fn spawn_ffmpeg(
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
         .map_err(|err| {
@@ -365,16 +292,19 @@ pub(crate) async fn scratch(cfg: &WorkerFfmpegConfig) -> Result<TempDir, Connect
 
 async fn reap(owner: Weak<Inner>) {
     loop {
-        sleep(Duration::from_secs(1)).await;
+        sleep(Duration::from_millis(500)).await;
         let Some(inner) = owner.upgrade() else {
             return;
         };
+        let idle_timeout = Duration::from_secs(inner.config.idle_timeout_secs);
         let expired: Vec<_> = {
             let mut sessions = inner.sessions.lock().await;
             let now = Instant::now();
             let ids: Vec<String> = sessions
                 .iter()
-                .filter(|(_, session)| session.expires <= now)
+                .filter(|(_, session)| {
+                    session.expires <= now || session.idle_duration() >= idle_timeout
+                })
                 .map(|(id, _)| id.clone())
                 .collect();
             ids.into_iter()

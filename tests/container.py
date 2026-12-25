@@ -218,7 +218,9 @@ def files(stack, dest):
         result = stack.start(source)
         assert result["activeMode"] == "DELIVERY_MODE_" + expected
         url = result["playlistOrStreamUrl"]
-        stack.start(code="resource_exhausted")
+        # Completed short transforms release compute permits while remaining cached & servable.
+        second = stack.start(source)
+        stack.rpc("StopTransformSession", {"transformSessionId": second["transformSessionId"]})
         fetch(url.rsplit("/", 2)[0] + "/invalid/stream.mp4", status=404)
         fetch(url.rsplit("/", 1)[0] + "/source.mkv", status=404)
         headers, body = fetch(url)
@@ -233,7 +235,7 @@ def files(stack, dest):
         out.write_bytes(body)
         decode(out)
         stack.stop(result)
-        print(f"PASS {expected}, progressive fMP4, ranges, seek, decode, capacity and cleanup")
+        print(f"PASS {expected}, progressive fMP4, ranges, seek, decode, permit release and cleanup")
 
 
 def relay_guard(stack):
@@ -270,29 +272,34 @@ def fail_closed_startup():
 def hls(stack, dest):
     result = stack.start(container="hls", height=90)
     assert result["activeMode"] == "DELIVERY_MODE_VIDEO_TRANSCODE"
+    assert not result["outputStream"].get("supportsByteRange", False)
     url = result["playlistOrStreamUrl"]
-    for _ in range(40):
-        headers, playlist = fetch(url)
-        if b"#EXT-X-ENDLIST" in playlist:
-            break
-        time.sleep(0.05)
+    headers, playlist = fetch(url)
     assert headers["Content-Type"] == "application/vnd.apple.mpegurl"
+    assert b"#EXT-X-VERSION:7" in playlist
+    assert b"#EXT-X-PLAYLIST-TYPE:VOD" in playlist
+    assert b'#EXT-X-MAP:URI="init.mp4"' in playlist
     assert b"#EXT-X-ENDLIST" in playlist
+    hls_dir = dest / "vod-hls"
+    hls_dir.mkdir(exist_ok=True)
+    init_headers, init_bytes = fetch(urljoin(url, "init.mp4"))
+    assert init_headers["Content-Type"] == "video/mp4"
+    (hls_dir / "init.mp4").write_bytes(init_bytes)
     names = [line for line in playlist.decode().splitlines() if not line.startswith("#")]
     assert len(names) >= 2
     for name in names:
-        assert name.startswith("seg_") and "/" not in name
+        assert name.startswith("seg_") and name.endswith(".m4s") and "/" not in name
         headers, segment = fetch(urljoin(url, name))
-        assert headers["Content-Type"] == "video/mp2t"
-        (dest / name).write_bytes(segment)
-    index = dest / "index.m3u8"
+        assert headers["Content-Type"] == "video/iso.segment"
+        (hls_dir / name).write_bytes(segment)
+    index = hls_dir / "index.m3u8"
     index.write_bytes(playlist)
     decode(index)
     preview = result["trickplay"]["spriteUrls"][0]
     assert fetch(preview)[1].startswith(b"\xff\xd8")
     stack.stop(result)
     fetch(preview, status=404)
-    print("PASS HLS, H.264 scaling, AAC, segment serving, seek, decode and cleanup")
+    print("PASS dynamic VOD HLS, H.264 scaling, AAC, fMP4 segment serving, seek, decode and cleanup")
 
 
 def assets(stack, dest):
@@ -425,6 +432,17 @@ def main():
             metrics.output_limit(stack, fetch)
         with stack.containers(Path(tmp), extra_env=["-e", "SUYORI_WORKER_MAX_FONTS=1"]):
             reliability.check_font_budget_and_sanitized_logs(stack, engine, fetch)
+        with stack.containers(Path(tmp), session_ttl=60,
+                              extra_env=["-e", "SUYORI_WORKER_IDLE_TIMEOUT_SECS=2"]):
+            idle = stack.start("styled.mkv", container="hls")
+            fetch(idle["playlistOrStreamUrl"])
+            time.sleep(3.2)
+            fetch(idle["playlistOrStreamUrl"], status=404)
+            stack.empty()
+            procs = engine("exec", stack.worker, "sh", "-c",
+                           'for p in /proc/[0-9]*/comm; do cat "$p" 2>/dev/null || true; done')
+            assert "ffmpeg" not in procs.splitlines(), f"lingering ffmpeg after idle reap: {procs}"
+            print("PASS idle timeout reaping removes session, scratch dir, and ffmpeg children")
 
 
 if __name__ == "__main__":
