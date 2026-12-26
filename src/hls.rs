@@ -3,6 +3,7 @@ pub(crate) mod keyframes;
 pub(crate) mod playlist;
 pub(crate) mod runner;
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -24,7 +25,10 @@ use crate::{
 };
 
 pub(crate) use playlist::{HLS_TARGET_SEGMENT_SECS, VodPlaylist};
-use runner::{ActiveRunner, segment_ready};
+use runner::{
+    ActiveRunner, cleanup_generation_artifacts, cleanup_unready_segments, kill_and_reap,
+    listed_ready_segments, segment_file_nonempty,
+};
 
 const WAIT_WINDOW_SEGMENTS: usize = 3;
 const PERMIT_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
@@ -52,6 +56,7 @@ pub(crate) struct HlsLaunchParams {
 pub(crate) struct HlsRuntimeState {
     pub generation: u64,
     pub runner: Option<ActiveRunner>,
+    pub ready_segments: HashSet<usize>,
     pub last_requested_idx: usize,
     pub last_segment_request: Instant,
     pub closed: bool,
@@ -67,13 +72,15 @@ pub(crate) struct HlsSession {
     relay: Arc<Relay>,
     compute_slots: Arc<Semaphore>,
     params: HlsLaunchParams,
+    seek_lock: Mutex<()>,
     state: Arc<Mutex<HlsRuntimeState>>,
     notify: Arc<Notify>,
 }
 
 impl HlsSession {
     /// Spawn generation 0 at `warm_idx`, wait for canonical `init.mp4`, fonts,
-    /// and the initial segment `seg_{warm_idx:05}.m4s`, then return the live controller.
+    /// and atomic completion of `seg_{warm_idx:05}.m4s` (listed in `gen_0.m3u8`),
+    /// then return the live controller.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn start_initial(
         playlist: VodPlaylist,
@@ -87,24 +94,14 @@ impl HlsSession {
         params: HlsLaunchParams,
         extraction: &Extraction,
     ) -> Result<(Arc<Self>, PathBuf), ConnectError> {
-        let seg_start = playlist.segment_start(warm_idx).unwrap_or(0.0);
-        let args = hls_runner_args(
-            &HlsRunnerInvocation {
-                input_port: relay.port,
-                mode: params.mode,
-                hw_accel: params.hw_accel,
-                vaapi_device: &params.vaapi_device,
-                source_video_codec: &params.source_video_codec,
-                max_video_bitrate_kbps: params.max_video_bitrate_kbps,
-                scale_height: params.scale_height,
-                tone_map: params.tone_map,
-                max_channels: params.max_channels,
-                start_position_seconds: seg_start,
-                start_number: warm_idx,
-                init_filename: "init.mp4",
-                playlist_filename: "gen_0.m3u8",
-                output_dir: &dir,
-            },
+        let args = build_runner_args(
+            &playlist,
+            &params,
+            relay.port,
+            warm_idx,
+            "init.mp4",
+            "gen_0.m3u8",
+            &dir,
             Some(extraction),
         );
         let mut child = spawn_hls_ffmpeg(&ffmpeg_bin, &args)?;
@@ -117,6 +114,8 @@ impl HlsSession {
             match child.try_wait() {
                 Ok(Some(exit)) if !exit.success() => {
                     let detail = stderr.drain_sanitized().await;
+                    cleanup_generation_artifacts(&dir, 0).await;
+                    cleanup_unready_segments(&dir, &HashSet::new()).await;
                     let msg = match detail {
                         Some(tail) => format!(
                             "ffmpeg startup failed: process exited with {} ({tail})",
@@ -137,26 +136,37 @@ impl HlsSession {
                 Err(_) => return Err(ConnectError::internal("ffmpeg wait failed")),
             }
             if let Err(err) = enforce_budget(&dir, max_output_bytes).await {
-                let _ = child.kill().await;
+                kill_and_reap(&mut child).await;
+                cleanup_generation_artifacts(&dir, 0).await;
+                cleanup_unready_segments(&dir, &HashSet::new()).await;
                 return Err(err);
             }
             let init_ok = tokio::fs::metadata(&init_path)
                 .await
                 .is_ok_and(|m| m.is_file() && m.len() > 0);
-            if init_ok && extraction.fonts_ready(&dir).await && segment_ready(&dir, warm_idx).await
+            if init_ok
+                && extraction.fonts_ready(&dir).await
+                && listed_ready_segments(&dir, 0).await.contains(&warm_idx)
             {
                 break;
             }
             sleep(Duration::from_millis(40)).await;
         }
 
+        let mut initial_ready: HashSet<usize> =
+            listed_ready_segments(&dir, 0).await.into_iter().collect();
+        if !still_running && segment_file_nonempty(&dir, warm_idx).await {
+            initial_ready.insert(warm_idx);
+        }
         let init_ok = tokio::fs::metadata(&init_path)
             .await
             .is_ok_and(|m| m.is_file() && m.len() > 0);
-        if !init_ok || !segment_ready(&dir, warm_idx).await {
+        if !init_ok || !initial_ready.contains(&warm_idx) {
             if still_running {
-                let _ = child.kill().await;
+                kill_and_reap(&mut child).await;
             }
+            cleanup_generation_artifacts(&dir, 0).await;
+            cleanup_unready_segments(&dir, &HashSet::new()).await;
             return Err(ConnectError::data_loss(
                 "ffmpeg startup failed: no output produced",
             ));
@@ -166,6 +176,7 @@ impl HlsSession {
         let state = Arc::new(Mutex::new(HlsRuntimeState {
             generation: 0,
             runner: None,
+            ready_segments: initial_ready.clone(),
             last_requested_idx: warm_idx,
             last_segment_request: Instant::now(),
             closed: false,
@@ -175,7 +186,7 @@ impl HlsSession {
             let runner = ActiveRunner::spawn(
                 0,
                 warm_idx,
-                Some(warm_idx),
+                initial_ready,
                 child,
                 stderr,
                 permit,
@@ -186,8 +197,9 @@ impl HlsSession {
             );
             state.lock().await.runner = Some(runner);
         } else {
-            // Short clip finished during startup: release compute permit immediately.
-            let _ = tokio::fs::remove_file(dir.join("gen_0.m3u8")).await;
+            // Short clip finished during startup: clean up gen_0 list and release permit.
+            cleanup_generation_artifacts(&dir, 0).await;
+            cleanup_unready_segments(&dir, &initial_ready).await;
             drop(permit);
         }
 
@@ -199,6 +211,7 @@ impl HlsSession {
             relay,
             compute_slots,
             params,
+            seek_lock: Mutex::new(()),
             state,
             notify,
         });
@@ -217,47 +230,70 @@ impl HlsSession {
         idx < self.playlist.segment_count()
     }
 
-    /// Ensure `seg_{idx:05}.m4s` is materialized on disk via fast-path cache hit,
-    /// in-window wait, or clean seek/restart of FFmpeg at `boundaries[idx]`.
+    async fn is_ready(&self, idx: usize) -> Option<bool> {
+        let ready = {
+            let mut guard = self.state.lock().await;
+            if guard.closed {
+                return None;
+            }
+            guard.last_requested_idx = idx;
+            guard.last_segment_request = Instant::now();
+            guard.ready_segments.contains(&idx)
+        };
+        if !ready {
+            return Some(false);
+        }
+        if segment_file_nonempty(&self.dir, idx).await {
+            return Some(true);
+        }
+        self.state.lock().await.ready_segments.remove(&idx);
+        Some(false)
+    }
+
+    /// Ensure `seg_{idx:05}.m4s` is atomically finalized on disk via fast-path
+    /// cache hit, in-window wait, or clean seek/restart of FFmpeg at `boundaries[idx]`.
     pub(crate) async fn ensure_segment(&self, idx: usize, expires: Instant) -> SegmentOutcome {
         if !self.has_segment(idx) || Instant::now() >= expires {
             return SegmentOutcome::NotFound;
         }
         let seg_path = self.dir.join(format!("seg_{idx:05}.m4s"));
 
-        // Fast path: already materialized on disk.
-        if segment_ready(&self.dir, idx).await {
-            let mut guard = self.state.lock().await;
-            if guard.closed {
-                return SegmentOutcome::NotFound;
-            }
-            guard.last_requested_idx = idx;
-            guard.last_segment_request = Instant::now();
-            return SegmentOutcome::Ready(seg_path);
+        // Fast path: already finalized and tracked in ready_segments.
+        match self.is_ready(idx).await {
+            None => return SegmentOutcome::NotFound,
+            Some(true) => return SegmentOutcome::Ready(seg_path),
+            Some(false) => {}
         }
 
-        // Coordinate wait vs seek/restart under lock so concurrent seeks serialize cleanly.
+        // Serialize seek restarts via `seek_lock` while never holding `state`
+        // across `stop_and_reap` or permit acquisition (prevents supervisor deadlocks).
         {
-            let mut guard = self.state.lock().await;
-            if guard.closed {
-                return SegmentOutcome::NotFound;
-            }
-            guard.last_requested_idx = idx;
-            guard.last_segment_request = Instant::now();
-
-            if segment_ready(&self.dir, idx).await {
-                return SegmentOutcome::Ready(seg_path);
+            let _seek_guard = self.seek_lock.lock().await;
+            match self.is_ready(idx).await {
+                None => return SegmentOutcome::NotFound,
+                Some(true) => return SegmentOutcome::Ready(seg_path),
+                Some(false) => {}
             }
 
-            let in_window = guard.runner.as_ref().is_some_and(|r| {
-                let runner_pos = r.highest_ready_idx.map_or(r.start_idx, |h| h + 1);
-                idx >= r.start_idx && idx <= runner_pos.saturating_add(WAIT_WINDOW_SEGMENTS)
-            });
+            let prev_runner = {
+                let mut guard = self.state.lock().await;
+                if guard.closed {
+                    return SegmentOutcome::NotFound;
+                }
+                let in_window = guard.runner.as_ref().is_some_and(|r| {
+                    let runner_pos = r.highest_ready_idx.map_or(r.start_idx, |h| h + 1);
+                    idx >= r.start_idx && idx <= runner_pos.saturating_add(WAIT_WINDOW_SEGMENTS)
+                });
+                if in_window {
+                    None
+                } else {
+                    Some(guard.runner.take())
+                }
+            };
 
-            if !in_window {
-                // Cleanly stop & reap any previous runner FIRST so its compute permit is freed.
-                if let Some(prev) = guard.runner.take() {
-                    prev.stop_and_reap().await;
+            if let Some(prev) = prev_runner {
+                if let Some(active) = prev {
+                    active.stop_and_reap().await;
                 }
                 let permit = match timeout(
                     PERMIT_WAIT_TIMEOUT,
@@ -270,40 +306,39 @@ impl HlsSession {
                     Err(_) => return SegmentOutcome::RetryLater,
                 };
 
-                let Some(seg_start) = self.playlist.segment_start(idx) else {
+                if self.playlist.segment_start(idx).is_none() {
                     return SegmentOutcome::NotFound;
-                };
+                }
+
+                let mut guard = self.state.lock().await;
+                if guard.closed {
+                    return SegmentOutcome::NotFound;
+                }
                 guard.generation = guard.generation.saturating_add(1);
                 let generation = guard.generation;
                 let init_name = format!("init_gen_{generation}.mp4");
                 let playlist_name = format!("gen_{generation}.m3u8");
-                let args = hls_runner_args(
-                    &HlsRunnerInvocation {
-                        input_port: self.relay.port,
-                        mode: self.params.mode,
-                        hw_accel: self.params.hw_accel,
-                        vaapi_device: &self.params.vaapi_device,
-                        source_video_codec: &self.params.source_video_codec,
-                        max_video_bitrate_kbps: self.params.max_video_bitrate_kbps,
-                        scale_height: self.params.scale_height,
-                        tone_map: self.params.tone_map,
-                        max_channels: self.params.max_channels,
-                        start_position_seconds: seg_start,
-                        start_number: idx,
-                        init_filename: &init_name,
-                        playlist_filename: &playlist_name,
-                        output_dir: &self.dir,
-                    },
+                let args = build_runner_args(
+                    &self.playlist,
+                    &self.params,
+                    self.relay.port,
+                    idx,
+                    &init_name,
+                    &playlist_name,
+                    &self.dir,
                     None,
                 );
                 match spawn_hls_ffmpeg(&self.ffmpeg_bin, &args) {
                     Ok(mut child) => {
+                        // Any cached segment >= idx will be overwritten in place by
+                        // this runner; drop it from ready_segments until finalized.
+                        guard.ready_segments.retain(|&s| s < idx);
                         let stderr = StderrRing::spawn(child.stderr.take());
                         guard.last_error = None;
                         guard.runner = Some(ActiveRunner::spawn(
                             generation,
                             idx,
-                            None,
+                            HashSet::new(),
                             child,
                             stderr,
                             permit,
@@ -321,12 +356,14 @@ impl HlsSession {
             }
         }
 
-        // Wait up to PROGRESSIVE_WAIT_LIMIT (8s) for atomic appearance of seg_{idx:05}.m4s.
+        // Wait up to PROGRESSIVE_WAIT_LIMIT (8s) for atomic readiness of seg_{idx:05}.m4s.
         let deadline = expires.min(Instant::now() + PROGRESSIVE_WAIT_LIMIT);
         loop {
             let notified = self.notify.notified();
-            if segment_ready(&self.dir, idx).await {
-                return SegmentOutcome::Ready(seg_path);
+            match self.is_ready(idx).await {
+                None => return SegmentOutcome::NotFound,
+                Some(true) => return SegmentOutcome::Ready(seg_path),
+                Some(false) => {}
             }
             let now = Instant::now();
             if now >= expires {
@@ -338,9 +375,9 @@ impl HlsSession {
                     return SegmentOutcome::NotFound;
                 }
                 if guard.runner.is_none() {
-                    // Runner exited; double-check disk once more.
+                    let ready = guard.ready_segments.contains(&idx);
                     drop(guard);
-                    if segment_ready(&self.dir, idx).await {
+                    if ready && segment_file_nonempty(&self.dir, idx).await {
                         return SegmentOutcome::Ready(seg_path);
                     }
                     return SegmentOutcome::NotFound;
@@ -376,6 +413,43 @@ impl HlsSession {
         }
         self.notify.notify_waiters();
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_runner_args(
+    playlist: &VodPlaylist,
+    params: &HlsLaunchParams,
+    input_port: u16,
+    start_idx: usize,
+    init_filename: &str,
+    playlist_filename: &str,
+    output_dir: &std::path::Path,
+    extraction: Option<&Extraction>,
+) -> Vec<String> {
+    let seg_start = playlist.segment_start(start_idx).unwrap_or(0.0);
+    let seek_target = playlist.segment_seek_target(start_idx);
+    let splits = playlist.relative_split_times(start_idx);
+    hls_runner_args(
+        &HlsRunnerInvocation {
+            input_port,
+            mode: params.mode,
+            hw_accel: params.hw_accel,
+            vaapi_device: &params.vaapi_device,
+            source_video_codec: &params.source_video_codec,
+            max_video_bitrate_kbps: params.max_video_bitrate_kbps,
+            scale_height: params.scale_height,
+            tone_map: params.tone_map,
+            max_channels: params.max_channels,
+            start_position_seconds: seg_start,
+            seek_target_seconds: seek_target,
+            start_number: start_idx,
+            relative_split_times: &splits,
+            init_filename,
+            playlist_filename,
+            output_dir,
+        },
+        extraction,
+    )
 }
 
 fn spawn_hls_ffmpeg(bin: &str, args: &[String]) -> Result<tokio::process::Child, ConnectError> {

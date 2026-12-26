@@ -11,6 +11,8 @@ pub(crate) const MIN_FINAL_SEGMENT_SECS: f64 = 0.5;
 pub(crate) struct VodPlaylist {
     /// Segment boundaries `[s_0, s_1, ..., s_N]` where `s_0 = 0.0` and `s_N = duration`.
     boundaries: Vec<f64>,
+    /// Sorted deduplicated source keyframes (empty for uniform fallback).
+    all_keyframes: Vec<f64>,
     #[cfg(test)]
     target_duration: u32,
     m3u8: String,
@@ -35,7 +37,7 @@ impl VodPlaylist {
             cursor += step;
         }
         boundaries.push(total);
-        Self::from_boundaries(boundaries)
+        Self::from_boundaries(boundaries, Vec::new())
     }
 
     /// Greedily group sorted source video keyframes into `~target_secs` segments.
@@ -60,17 +62,17 @@ impl VodPlaylist {
 
         let mut boundaries = vec![0.0];
         let mut seg_start = 0.0;
-        for kf in sorted {
+        for &kf in &sorted {
             if kf - seg_start >= step && total - kf >= MIN_FINAL_SEGMENT_SECS {
                 boundaries.push(kf);
                 seg_start = kf;
             }
         }
         boundaries.push(total);
-        Self::from_boundaries(boundaries)
+        Self::from_boundaries(boundaries, sorted)
     }
 
-    fn from_boundaries(boundaries: Vec<f64>) -> Self {
+    fn from_boundaries(boundaries: Vec<f64>, all_keyframes: Vec<f64>) -> Self {
         let mut max_dur = 1.0f64;
         for pair in boundaries.windows(2) {
             let dur = (pair[1] - pair[0]).max(0.001);
@@ -95,6 +97,7 @@ impl VodPlaylist {
         m3u8.push_str("#EXT-X-ENDLIST\n");
         Self {
             boundaries,
+            all_keyframes,
             #[cfg(test)]
             target_duration,
             m3u8,
@@ -107,6 +110,38 @@ impl VodPlaylist {
 
     pub(crate) fn segment_start(&self, idx: usize) -> Option<f64> {
         (idx < self.segment_count()).then(|| self.boundaries[idx])
+    }
+
+    /// Safe intra-GOP seek target for `-noaccurate_seek -ss` so Matroska/MP4
+    /// stream-copy seeks always land on the exact keyframe at `boundaries[idx]`
+    /// despite B-frame reorder delay (`bf=3..8`).
+    pub(crate) fn segment_seek_target(&self, idx: usize) -> f64 {
+        if idx == 0 || idx >= self.segment_count() {
+            return 0.0;
+        }
+        let spos = self.boundaries[idx];
+        let next_kf = self
+            .all_keyframes
+            .iter()
+            .copied()
+            .find(|&k| k > spos + 0.05)
+            .unwrap_or_else(|| self.boundaries.get(idx + 1).copied().unwrap_or(spos + 1.0));
+        let gap = (next_kf - spos).max(0.0);
+        spos + 0.5_f64.min(gap * 0.5)
+    }
+
+    /// Internal segment split offsets relative to `boundaries[start_idx]` for
+    /// `-f segment -segment_times`. Empty when starting on the final segment.
+    pub(crate) fn relative_split_times(&self, start_idx: usize) -> Vec<f64> {
+        let count = self.segment_count();
+        if start_idx + 1 >= count {
+            return Vec::new();
+        }
+        let origin = self.boundaries[start_idx];
+        self.boundaries[start_idx + 1..count]
+            .iter()
+            .map(|&b| (b - origin).max(0.0))
+            .collect()
     }
 
     pub(crate) fn segment_for_position(&self, pos_secs: f64) -> usize {
@@ -187,5 +222,22 @@ mod tests {
         assert_eq!(playlist.segment_for_position(7.5), 1);
         assert_eq!(playlist.segment_for_position(15.0), 2);
         assert_eq!(playlist.segment_for_position(999.0), 3);
+
+        // segment_seek_target: 0.0 for idx 0; safe intra-GOP midpoint capped at +0.5s otherwise.
+        assert_eq!(playlist.segment_seek_target(0), 0.0);
+        // boundaries[1] = 7.5, next keyframe = 10.0 (gap 2.5 -> +0.5 => 8.0).
+        assert!((playlist.segment_seek_target(1) - 8.0).abs() < 1e-6);
+        // boundaries[2] = 14.0, next keyframe = 19.5 (gap 5.5 -> +0.5 => 14.5).
+        assert!((playlist.segment_seek_target(2) - 14.5).abs() < 1e-6);
+        // Tight intra-GOP keyframe spacing (< 1.0s) uses half the gap so it never crosses next_kf.
+        let tight = VodPlaylist::from_keyframes(20.0, &[0.0, 6.0, 6.4, 12.5], 6.0);
+        assert_eq!(tight.boundaries(), &[0.0, 6.0, 12.5, 20.0]);
+        assert!((tight.segment_seek_target(1) - 6.2).abs() < 1e-6);
+
+        // relative_split_times: internal splits relative to boundaries[start_idx]; empty for final segment.
+        assert_eq!(playlist.relative_split_times(0), vec![7.5, 14.0, 24.0]);
+        assert_eq!(playlist.relative_split_times(1), vec![6.5, 16.5]);
+        assert_eq!(playlist.relative_split_times(2), vec![10.0]);
+        assert!(playlist.relative_split_times(3).is_empty());
     }
 }

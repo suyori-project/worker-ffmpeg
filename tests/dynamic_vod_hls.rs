@@ -790,6 +790,7 @@ pathlib.Path({pid_file:?}).write_text(str(os.getpid()))
 out_dir = pathlib.Path(args[-1]).parent
 (out_dir / "init.mp4").write_bytes(b"ftypinitmoov")
 (out_dir / "seg_00000.m4s").write_bytes(b"moofseg0mdat")
+(out_dir / "gen_0.m3u8").write_text('#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:6.0,\nseg_00000.m4s\n')
 time.sleep(30)
 "#
         ),

@@ -22,10 +22,13 @@ async fn progressive_subtitle_serves_complete_lines_while_writing_and_true_on_co
     let (tx, rx) = watch::channel(OutputState::Writing);
     let expires = Instant::now() + Duration::from_secs(10);
 
-    // Header without [Events] + Format -> 503 Retry-After: 1 after wait limit.
-    tokio::fs::write(&staged_path, b"[Script Info]\nTitle: Pending\n")
-        .await
-        .unwrap();
+    // Header with bare [Events] + Format (zero Dialogue lines) -> 503 Retry-After: 1.
+    tokio::fs::write(
+        &staged_path,
+        b"[Script Info]\nTitle: Pending\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n",
+    )
+    .await
+    .unwrap();
     let waiting = serve_pending_subtitle_within(
         final_path.clone(),
         "text/x-ssa; charset=utf-8",

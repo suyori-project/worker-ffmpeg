@@ -9,7 +9,7 @@ use tokio::time::timeout;
 
 const OPENING_WINDOW: u64 = 64 << 10;
 pub(super) const MAX_TOTAL_BYTES: u64 = 4 << 20;
-const MAX_RANGE_REQUESTS: u32 = 12;
+const MAX_RANGE_REQUESTS: u32 = 24;
 const PARSE_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Attempt to extract video keyframe timestamps via bounded Range reads against

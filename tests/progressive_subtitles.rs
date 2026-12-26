@@ -130,7 +130,7 @@ async fn start_worker_http(worker: &WorkerFfmpegPlugin) -> (String, tokio::task:
     (format!("http://{addr}"), handle)
 }
 
-fn generate_30s_mkv(dir: &Path) -> PathBuf {
+fn generate_40s_mkv(dir: &Path) -> PathBuf {
     let ass = dir.join("source.ass");
     let mut ass_lines = vec![
         "[Script Info]".to_owned(),
@@ -146,7 +146,7 @@ fn generate_30s_mkv(dir: &Path) -> PathBuf {
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text".to_owned(),
     ];
     let mut vtt_lines = vec!["WEBVTT".to_owned(), String::new()];
-    for sec in (0..30).step_by(2) {
+    for sec in (0..40).step_by(2) {
         ass_lines.push(format!(
             "Dialogue: 0,0:00:{sec:02}.00,0:00:{:02}.50,Default,,0,0,0,,Cue at {sec}s",
             sec + 1
@@ -169,11 +169,11 @@ fn generate_30s_mkv(dir: &Path) -> PathBuf {
             "-f",
             "lavfi",
             "-i",
-            "testsrc2=duration=30:size=160x90:rate=12",
+            "testsrc2=duration=40:size=160x90:rate=12",
             "-f",
             "lavfi",
             "-i",
-            "sine=frequency=440:duration=30",
+            "sine=frequency=440:duration=40",
             "-i",
         ])
         .arg(&ass)
@@ -206,7 +206,7 @@ fn generate_30s_mkv(dir: &Path) -> PathBuf {
         .arg(&mkv)
         .status()
         .unwrap();
-    assert!(status.success(), "failed to generate 30s MKV fixture");
+    assert!(status.success(), "failed to generate 40s MKV fixture");
     mkv
 }
 
@@ -219,7 +219,7 @@ async fn resume_anchored_pass1_and_backfill_merge_with_real_ffmpeg() {
     let temp = tempfile::tempdir().unwrap();
     let media_dir = temp.path().join("media");
     std::fs::create_dir_all(&media_dir).unwrap();
-    let mkv = generate_30s_mkv(&media_dir);
+    let mkv = generate_40s_mkv(&media_dir);
     let size_bytes = std::fs::metadata(&mkv).unwrap().len();
     let (origin, origin_task) = start_file_server(Arc::new(media_dir)).await;
 
@@ -265,7 +265,7 @@ os.execvp("ffmpeg", ["ffmpeg", *sys.argv[1:]])
     let started = client
         .start_transform_session(StartTransformSessionRequest {
             source_stream: MessageField::some(MediaStreamDescriptor {
-                session_id: "src-30s".into(),
+                session_id: "src-40s".into(),
                 delivery_mode: EnumValue::from(DeliveryMode::DELIVERY_MODE_DIRECT_STREAM),
                 stream_url: format!("{origin}/media/episode.mkv"),
                 container: "mkv".into(),
@@ -299,7 +299,7 @@ os.execvp("ffmpeg", ["ffmpeg", *sys.argv[1:]])
                 preserve_hdr_metadata: true,
                 ..Default::default()
             }),
-            start_position_seconds: 18.0,
+            start_position_seconds: 28.0,
             ..Default::default()
         })
         .await
@@ -325,8 +325,8 @@ os.execvp("ffmpeg", ["ffmpeg", *sys.argv[1:]])
     }
     assert!(pass2_started.exists(), "Pass 2 backfill never started");
 
-    // Progressive request during Pass 2 immediately returns Pass 1 cues around 18s
-    // with X-Suyori-Subtitle-Complete: false (and without early 0s cues yet).
+    // Progressive request during Pass 2 immediately returns Pass 1 cues around 28s
+    // (20s lookback -> 8s..40s) with X-Suyori-Subtitle-Complete: false (without 0s cues yet).
     let prog_ass = http
         .get(&ass_url)
         .header("X-Suyori-Subtitle-Progressive", "1")
@@ -343,8 +343,8 @@ os.execvp("ffmpeg", ["ffmpeg", *sys.argv[1:]])
     );
     let prog_ass_body = prog_ass.text().await.unwrap();
     assert!(prog_ass_body.ends_with('\n'));
-    assert!(prog_ass_body.contains("Cue at 18s"), "{prog_ass_body}");
     assert!(prog_ass_body.contains("Cue at 28s"), "{prog_ass_body}");
+    assert!(prog_ass_body.contains("Cue at 38s"), "{prog_ass_body}");
     assert!(!prog_ass_body.contains("Cue at 0s"), "{prog_ass_body}");
 
     // Non-progressive request waits for completion while Pass 2 is running.
@@ -358,7 +358,7 @@ os.execvp("ffmpeg", ["ffmpeg", *sys.argv[1:]])
         "non-progressive request returned early"
     );
 
-    // Release Pass 2 -> real FFmpeg backfills 0..23s -> merge & atomic publish!
+    // Release Pass 2 -> real FFmpeg backfills 0..33s -> merge & atomic publish!
     std::fs::write(&pass2_release, "go").unwrap();
     let final_ass_resp = waiter.await.unwrap();
     assert_eq!(final_ass_resp.status(), StatusCode::OK);
@@ -370,7 +370,7 @@ os.execvp("ffmpeg", ["ffmpeg", *sys.argv[1:]])
         "true"
     );
     let final_ass = final_ass_resp.text().await.unwrap();
-    for sec in (0..30).step_by(2) {
+    for sec in (0..40).step_by(2) {
         let needle = format!("Cue at {sec}s");
         assert_eq!(
             final_ass.matches(&needle).count(),
@@ -396,7 +396,7 @@ os.execvp("ffmpeg", ["ffmpeg", *sys.argv[1:]])
     );
     assert_eq!(prog_done.text().await.unwrap(), final_ass);
 
-    // Merged WebVTT also has all 15 cues with zero overlap duplicates.
+    // Merged WebVTT also has all 20 cues with zero overlap duplicates.
     let final_vtt_resp = http.get(&vtt_url).send().await.unwrap();
     assert_eq!(final_vtt_resp.status(), StatusCode::OK);
     assert_eq!(
@@ -408,7 +408,7 @@ os.execvp("ffmpeg", ["ffmpeg", *sys.argv[1:]])
     );
     let final_vtt = final_vtt_resp.text().await.unwrap();
     assert!(final_vtt.starts_with("WEBVTT"));
-    for sec in (0..30).step_by(2) {
+    for sec in (0..40).step_by(2) {
         let needle = format!("VTT cue at {sec}s");
         assert_eq!(
             final_vtt.matches(&needle).count(),
@@ -428,6 +428,162 @@ os.execvp("ffmpeg", ["ffmpeg", *sys.argv[1:]])
             StatusCode::NOT_FOUND
         );
     }
+
+    client
+        .stop_transform_session(StopTransformSessionRequest {
+            transform_session_id: started.transform_session_id,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    worker.shutdown().await;
+    http_task.abort();
+    origin_task.abort();
+}
+
+#[tokio::test]
+async fn progressive_ass_waits_for_first_dialogue_cue_with_real_ffmpeg() {
+    if !has_real_ffmpeg() {
+        eprintln!("skipping real-ffmpeg cue-gated subtitle test: ffmpeg/ffprobe unavailable");
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let media_dir = temp.path().join("media");
+    std::fs::create_dir_all(&media_dir).unwrap();
+    let mkv = generate_40s_mkv(&media_dir);
+    let size_bytes = std::fs::metadata(&mkv).unwrap().len();
+    let (origin, origin_task) = start_file_server(Arc::new(media_dir)).await;
+
+    // Wrapper that stages ONLY the ASS header + Format: line into `.part` while pausing
+    // the subtitle extractor, proving progressive HTTP waits until a Dialogue: line arrives.
+    let header_ready = temp.path().join("sub_header.ready");
+    let release_sub = temp.path().join("sub.release");
+    let wrapper = temp.path().join("ffmpeg-sub-gate");
+    write_exec(
+        &wrapper,
+        &format!(
+            r#"#!/usr/bin/env python3
+import os, pathlib, sys, time
+args = sys.argv[1:]
+ass_parts = [a for a in args if a.endswith(".ass.part")]
+if "-vn" in args and "-an" in args and ass_parts:
+    pathlib.Path(ass_parts[0]).write_text(
+        "[Script Info]\nScriptType: v4.00+\n[Events]\n"
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n",
+        encoding="utf-8",
+    )
+    pathlib.Path({header_ready:?}).write_text("1", encoding="utf-8")
+    deadline = time.monotonic() + 15.0
+    while not pathlib.Path({release_sub:?}).exists() and time.monotonic() < deadline:
+        time.sleep(0.02)
+os.execvp("ffmpeg", ["ffmpeg", *args])
+"#
+        ),
+    );
+
+    let probe_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let placeholder_port = probe_listener.local_addr().unwrap().port();
+    drop(probe_listener);
+
+    let worker = WorkerFfmpegPlugin::try_new(WorkerFfmpegConfig {
+        public_base_url: format!("http://127.0.0.1:{placeholder_port}"),
+        media_relay_origin: origin.clone(),
+        ffmpeg_bin: wrapper.to_string_lossy().into_owned(),
+        ffprobe_bin: "ffprobe".into(),
+        work_dir: temp.path().join("work"),
+        ..Default::default()
+    })
+    .unwrap();
+    let (worker_base, http_task) = start_worker_http(&worker).await;
+    let client = test_client(worker.server().into_router());
+    let http = http_client();
+
+    let started = client
+        .start_transform_session(StartTransformSessionRequest {
+            source_stream: MessageField::some(MediaStreamDescriptor {
+                session_id: "src-cue-gate".into(),
+                delivery_mode: EnumValue::from(DeliveryMode::DELIVERY_MODE_DIRECT_STREAM),
+                stream_url: format!("{origin}/media/episode.mkv"),
+                container: "mkv".into(),
+                video_codec: "h264".into(),
+                audio_codec: "aac".into(),
+                hdr_profile: EnumValue::from(HdrProfile::HDR_PROFILE_SDR),
+                width: 160,
+                height: 90,
+                size_bytes,
+                supports_byte_range: true,
+                ..Default::default()
+            }),
+            client: MessageField::some(ClientCapabilities {
+                client_id: "web-player".into(),
+                platform: "web".into(),
+                player_engine: "hlsjs".into(),
+                direct_containers: vec!["hls".into()],
+                video_codecs: vec!["h264".into()],
+                audio_codecs: vec!["aac".into()],
+                subtitle_formats: vec!["ass".into()],
+                max_bit_depth: 8,
+                max_height: 1080,
+                max_audio_channels: 2,
+                ..Default::default()
+            }),
+            limits: MessageField::some(TransformPolicyLimits {
+                allow_lossless_remux: true,
+                allow_audio_transcode: true,
+                allow_video_transcode: false,
+                preserve_ass_subtitles: true,
+                preserve_hdr_metadata: true,
+                ..Default::default()
+            }),
+            start_position_seconds: 0.0,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_view()
+        .to_owned_message();
+    let ass_url = started.embedded_subtitles[0]
+        .url
+        .as_deref()
+        .unwrap()
+        .replacen(
+            &format!("http://127.0.0.1:{placeholder_port}"),
+            &worker_base,
+            1,
+        );
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !header_ready.exists() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        header_ready.exists(),
+        "subtitle header gate never triggered"
+    );
+
+    // Start a progressive fetch while only bare `Format:` is in `.part`: it MUST wait!
+    let prog_http = http.clone();
+    let prog_url = ass_url.clone();
+    let prog_task = tokio::spawn(async move {
+        prog_http
+            .get(&prog_url)
+            .header("X-Suyori-Subtitle-Progressive", "1")
+            .send()
+            .await
+            .unwrap()
+    });
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(
+        !prog_task.is_finished(),
+        "progressive ASS served a zero-cue Format:-only snapshot prematurely"
+    );
+
+    // Release real FFmpeg -> Dialogue: lines flush -> progressive request succeeds with cues!
+    std::fs::write(&release_sub, "go").unwrap();
+    let resp = prog_task.await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.text().await.unwrap();
+    assert!(body.contains("Dialogue:"), "missing Dialogue cue:\n{body}");
 
     client
         .stop_transform_session(StopTransformSessionRequest {

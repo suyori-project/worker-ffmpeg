@@ -96,16 +96,27 @@ fn resume_subtitle_args_anchor_pass1_and_backfill_pass2_above_10s() {
     assert!(!single.iter().any(|a| a == "-ss"));
     assert!(!single.iter().any(|a| a == "-copyts"));
 
-    // > 10.0s runs fast resume Pass 1 with -noaccurate_seek -ss (start-10.0) before -i and -copyts.
-    let pass1 = subtitle_pass1_args(4242, dir, &assets, 18.0);
-    assert_eq!(pass1, subtitle_resume_args(4242, dir, &assets, 18.0));
+    // > 10.0s runs fast resume Pass 1 with -noaccurate_seek -ss max(0, start-20.0) before -i and -copyts.
+    let pass1_clamped = subtitle_pass1_args(4242, dir, &assets, 18.0);
+    assert_eq!(
+        pass1_clamped,
+        subtitle_resume_args(4242, dir, &assets, 18.0)
+    );
+    assert!(
+        pass1_clamped
+            .windows(3)
+            .any(|w| w == ["-noaccurate_seek", "-ss", "0.000"])
+    );
+
+    let pass1 = subtitle_pass1_args(4242, dir, &assets, 35.0);
+    assert_eq!(pass1, subtitle_resume_args(4242, dir, &assets, 35.0));
     let ss_pos = pass1.iter().position(|a| a == "-ss").unwrap();
     let i_pos = pass1.iter().position(|a| a == "-i").unwrap();
     assert!(ss_pos < i_pos);
     assert!(
         pass1
             .windows(3)
-            .any(|w| w == ["-noaccurate_seek", "-ss", "8.000"])
+            .any(|w| w == ["-noaccurate_seek", "-ss", "15.000"])
     );
     assert!(pass1.iter().any(|a| a == "-copyts"));
     assert!(pass1.windows(3).any(|w| w == ["-vn", "-an", "-dn"]));
@@ -118,11 +129,11 @@ fn resume_subtitle_args_anchor_pass1_and_backfill_pass2_above_10s() {
     }));
 
     // Pass 2 backfill runs from t=0.0 with per-output -to (start + 5.0) into .backfill.
-    let pass2 = subtitle_backfill_args(4242, dir, &assets, 18.0);
+    let pass2 = subtitle_backfill_args(4242, dir, &assets, 35.0);
     assert!(!pass2.iter().any(|a| a == "-ss"));
     assert!(pass2.windows(3).any(|w| w == ["-vn", "-an", "-dn"]));
     assert_eq!(
-        pass2.windows(2).filter(|w| *w == ["-to", "23.000"]).count(),
+        pass2.windows(2).filter(|w| *w == ["-to", "40.000"]).count(),
         2
     );
     assert!(pass2.windows(3).any(|w| {
@@ -142,8 +153,51 @@ fn resume_subtitle_args_anchor_pass1_and_backfill_pass2_above_10s() {
 }
 
 #[test]
-fn hls_runner_args_preserve_timestamps_hevc_tag_and_throwaway_init_on_seek() {
+fn hls_runner_args_preserve_timestamps_hevc_tag_and_exact_segment_boundaries() {
     let dir = Path::new("/tmp/hls-runner-test");
+    // Stream-copy at t=0: no -ss, ALWAYS -copyts, exact -segment_times.
+    let gen0_args = hls_runner_args(
+        &HlsRunnerInvocation {
+            input_port: 5555,
+            mode: DELIVERY_MODE_LOSSLESS_REMUX,
+            hw_accel: HARDWARE_ACCEL_KIND_NONE,
+            vaapi_device: "/dev/dri/renderD128",
+            source_video_codec: "h264",
+            max_video_bitrate_kbps: None,
+            scale_height: None,
+            tone_map: false,
+            max_channels: 2,
+            start_position_seconds: 0.0,
+            seek_target_seconds: 0.0,
+            start_number: 0,
+            relative_split_times: &[7.5, 14.0],
+            init_filename: "init.mp4",
+            playlist_filename: "gen_0.m3u8",
+            output_dir: dir,
+        },
+        None,
+    );
+    assert!(!gen0_args.iter().any(|a| a == "-ss"));
+    assert!(!gen0_args.iter().any(|a| a == "-noaccurate_seek"));
+    assert!(gen0_args.iter().any(|a| a == "-copyts"));
+    assert!(
+        gen0_args
+            .windows(2)
+            .any(|w| w == ["-avoid_negative_ts", "disabled"])
+    );
+    assert!(gen0_args.windows(2).any(|w| w == ["-f", "segment"]));
+    assert!(
+        gen0_args
+            .windows(2)
+            .any(|w| w == ["-segment_times", "7.500000,14.000000"])
+    );
+    assert!(
+        gen0_args
+            .windows(2)
+            .any(|w| w == ["-segment_time_delta", "0.05"])
+    );
+
+    // Stream-copy seek: uses intra-GOP seek_target_seconds, -copyts, hvc1 tag, throwaway init.
     let copy_args = hls_runner_args(
         &HlsRunnerInvocation {
             input_port: 5555,
@@ -156,33 +210,79 @@ fn hls_runner_args_preserve_timestamps_hevc_tag_and_throwaway_init_on_seek() {
             tone_map: false,
             max_channels: 2,
             start_position_seconds: 60.0,
+            seek_target_seconds: 60.5,
             start_number: 10,
+            relative_split_times: &[6.5, 13.0],
             init_filename: "init_gen_1.mp4",
             playlist_filename: "gen_1.m3u8",
             output_dir: dir,
         },
         None,
     );
-    assert!(copy_args.iter().any(|a| a == "-noaccurate_seek"));
+    assert!(
+        copy_args
+            .windows(3)
+            .any(|w| w == ["-noaccurate_seek", "-ss", "60.500000"])
+    );
     assert!(copy_args.iter().any(|a| a == "-copyts"));
     assert!(copy_args.windows(2).any(|w| w == ["-tag:v", "hvc1"]));
-    assert!(copy_args.windows(2).any(|w| w == ["-start_number", "10"]));
     assert!(
         copy_args
             .windows(2)
-            .any(|w| w == ["-hls_fmp4_init_filename", "init_gen_1.mp4"])
+            .any(|w| w == ["-segment_start_number", "10"])
+    );
+    assert!(copy_args.windows(2).any(|w| w
+        == [
+            "-segment_header_filename",
+            "/tmp/hls-runner-test/init_gen_1.mp4"
+        ]));
+    assert!(
+        copy_args
+            .windows(2)
+            .any(|w| w == ["-segment_list", "/tmp/hls-runner-test/gen_1.m3u8"])
     );
     assert!(
         copy_args
             .windows(2)
-            .any(|w| w == ["-hls_segment_options", "movflags=+frag_discont"])
+            .any(|w| w == ["-segment_list_flags", "+live"])
     );
+    assert!(copy_args.windows(2).any(|w| {
+        w == [
+            "-segment_format_options",
+            "movflags=+frag_keyframe+empty_moov+default_base_moof+frag_discont+delay_moov",
+        ]
+    }));
+
+    // Final single segment: empty relative_split_times emits -segment_time 86400 and NO -segment_times.
+    let final_seg_args = hls_runner_args(
+        &HlsRunnerInvocation {
+            input_port: 5555,
+            mode: DELIVERY_MODE_LOSSLESS_REMUX,
+            hw_accel: HARDWARE_ACCEL_KIND_NONE,
+            vaapi_device: "/dev/dri/renderD128",
+            source_video_codec: "h264",
+            max_video_bitrate_kbps: None,
+            scale_height: None,
+            tone_map: false,
+            max_channels: 2,
+            start_position_seconds: 84.0,
+            seek_target_seconds: 84.5,
+            start_number: 14,
+            relative_split_times: &[],
+            init_filename: "init_gen_2.mp4",
+            playlist_filename: "gen_2.m3u8",
+            output_dir: dir,
+        },
+        None,
+    );
+    assert!(!final_seg_args.iter().any(|a| a == "-segment_times"));
     assert!(
-        copy_args
+        final_seg_args
             .windows(2)
-            .any(|w| w == ["-hls_flags", "independent_segments+temp_file"])
+            .any(|w| w == ["-segment_time", "86400"])
     );
 
+    // Video transcode seek: accurate -ss at exact boundary, -output_ts_offset, -force_key_frames.
     let transcode_args = hls_runner_args(
         &HlsRunnerInvocation {
             input_port: 5555,
@@ -195,13 +295,18 @@ fn hls_runner_args_preserve_timestamps_hevc_tag_and_throwaway_init_on_seek() {
             tone_map: false,
             max_channels: 2,
             start_position_seconds: 60.0,
+            seek_target_seconds: 60.5,
             start_number: 10,
+            relative_split_times: &[6.0, 12.0],
             init_filename: "init_gen_2.mp4",
             playlist_filename: "gen_2.m3u8",
             output_dir: dir,
         },
         None,
     );
+    assert!(!transcode_args.iter().any(|a| a == "-noaccurate_seek"));
+    assert!(!transcode_args.iter().any(|a| a == "-copyts"));
+    assert!(transcode_args.windows(2).any(|w| w == ["-ss", "60.000000"]));
     assert!(
         transcode_args
             .windows(2)
@@ -211,6 +316,11 @@ fn hls_runner_args_preserve_timestamps_hevc_tag_and_throwaway_init_on_seek() {
         transcode_args
             .windows(2)
             .any(|w| w == ["-force_key_frames", "expr:gte(t,n_forced*6)"])
+    );
+    assert!(
+        transcode_args
+            .windows(2)
+            .any(|w| w == ["-segment_times", "6.000000,12.000000"])
     );
     assert!(!transcode_args.iter().any(|a| a == "-tag:v"));
 }

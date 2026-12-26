@@ -3,7 +3,8 @@
 use std::collections::HashSet;
 
 /// Extract a safe, line-complete progressive prefix from a growing staged `.part`
-/// subtitle file. Never returns a partial or truncated trailing line.
+/// subtitle file. Never returns a partial trailing line or header-only prefix
+/// without at least one complete cue (`Dialogue:` for ASS/SSA, `-->` for WebVTT).
 pub(crate) fn extract_progressive_snapshot<'a>(raw: &'a [u8], format: &str) -> Option<&'a [u8]> {
     if format.eq_ignore_ascii_case("vtt") || format.eq_ignore_ascii_case("webvtt") {
         let trimmed = raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(raw);
@@ -20,7 +21,16 @@ pub(crate) fn extract_progressive_snapshot<'a>(raw: &'a [u8], format: &str) -> O
             .rposition(|w| w == b"\r\n\r\n")
             .map(|idx| idx + 4);
         let end = end_lf.into_iter().chain(end_crlf).max()?;
-        return Some(&raw[..end]);
+        let candidate = &raw[..end];
+        let norm = normalize_newlines(&String::from_utf8_lossy(candidate));
+        let (_, blocks) = split_vtt_blocks(&norm);
+        let has_cue = blocks.iter().any(|block| {
+            !block.starts_with("NOTE")
+                && !block.starts_with("STYLE")
+                && !block.starts_with("REGION")
+                && block.lines().any(|line| line.contains("-->"))
+        });
+        return has_cue.then_some(candidate);
     }
 
     let last_nl = raw.iter().rposition(|&b| b == b'\n')?;
@@ -38,9 +48,7 @@ pub(crate) fn extract_progressive_snapshot<'a>(raw: &'a [u8], format: &str) -> O
             continue;
         }
         if in_events {
-            if starts_with_ignore_ascii_case(trimmed, "format:")
-                || starts_with_ignore_ascii_case(trimmed, "dialogue:")
-            {
+            if starts_with_ignore_ascii_case(trimmed, "dialogue:") {
                 return Some(complete);
             }
             if trimmed.starts_with('[') && trimmed.ends_with(']') {
@@ -52,7 +60,7 @@ pub(crate) fn extract_progressive_snapshot<'a>(raw: &'a [u8], format: &str) -> O
 }
 
 /// Merge Pass 2 backfill (`0..start+overlap`) with Pass 1 resume window
-/// (`start-10s..EOF`), removing exact duplicate events/cues from the overlap.
+/// (`start-20s..EOF`), removing exact duplicate events/cues from the overlap.
 pub(crate) fn merge_subtitle_passes(format: &str, backfill: &[u8], pass1: &[u8]) -> Vec<u8> {
     if format.eq_ignore_ascii_case("vtt") || format.eq_ignore_ascii_case("webvtt") {
         merge_webvtt(backfill, pass1)

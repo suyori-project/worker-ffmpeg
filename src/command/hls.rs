@@ -19,13 +19,15 @@ pub(crate) struct HlsRunnerInvocation<'a> {
     pub tone_map: bool,
     pub max_channels: u32,
     pub start_position_seconds: f64,
+    pub seek_target_seconds: f64,
     pub start_number: usize,
+    pub relative_split_times: &'a [f64],
     pub init_filename: &'a str,
     pub playlist_filename: &'a str,
     pub output_dir: &'a Path,
 }
 
-/// Build shell-free arguments for a dynamic VOD HLS fMP4 runner generation.
+/// Build shell-free arguments for an exact-boundary VOD HLS fMP4 runner generation.
 pub(crate) fn hls_runner_args(
     spec: &HlsRunnerInvocation<'_>,
     fonts: Option<&crate::assets::Extraction>,
@@ -48,20 +50,24 @@ pub(crate) fn hls_runner_args(
     );
     if video {
         args.extend(init);
-    }
-    if spec.start_position_seconds > 0.0 {
-        if !video {
-            args.push("-noaccurate_seek".into());
+        if spec.start_position_seconds > 0.0 {
+            args.extend(["-ss".into(), format!("{:.6}", spec.start_position_seconds)]);
         }
-        args.extend(["-ss".into(), format!("{:.6}", spec.start_position_seconds)]);
+    } else if spec.start_number > 0 && spec.start_position_seconds > 0.0 {
+        args.push("-noaccurate_seek".into());
+        args.extend(["-ss".into(), format!("{:.6}", spec.seek_target_seconds)]);
     }
     if let Some(assets) = fonts {
         assets.dump_fonts(&mut args, spec.output_dir);
     }
     args.extend(input_args(spec.input_port));
-    if !video && spec.start_position_seconds > 0.0 {
+    if !video {
+        // Keep a unified timestamp base across gen 0 (t=0) and seek generations.
         args.push("-copyts".into());
     }
+    // Prevent avoid_negative_ts from shifting only gen 0 (t=0) by an extra
+    // B-frame reorder delay relative to seek generations.
+    args.extend(["-avoid_negative_ts".into(), "disabled".into()]);
     args.extend(["-map".into(), "0:V:0".into(), "-map".into(), "0:a:0".into()]);
     if video {
         args.extend(encode);
@@ -101,31 +107,52 @@ pub(crate) fn hls_runner_args(
         ]);
     }
     args.extend([
-        "-hls_segment_options".into(),
-        "movflags=+frag_discont".into(),
         "-f".into(),
-        "hls".into(),
-        "-hls_time".into(),
-        DEFAULT_HLS_SEGMENT_SECS.to_string(),
-        "-hls_playlist_type".into(),
-        "event".into(),
-        "-hls_flags".into(),
-        "independent_segments+temp_file".into(),
-        "-hls_segment_type".into(),
-        "fmp4".into(),
-        "-hls_fmp4_init_filename".into(),
-        spec.init_filename.into(),
-        "-start_number".into(),
-        spec.start_number.to_string(),
-        "-hls_segment_filename".into(),
+        "segment".into(),
+        "-segment_format".into(),
+        "mp4".into(),
+        "-segment_format_options".into(),
+        "movflags=+frag_keyframe+empty_moov+default_base_moof+frag_discont+delay_moov".into(),
+        "-segment_header_filename".into(),
         spec.output_dir
-            .join("seg_%05d.m4s")
+            .join(spec.init_filename)
             .to_string_lossy()
             .into_owned(),
+        "-individual_header_trailer".into(),
+        "0".into(),
+        "-segment_list".into(),
         spec.output_dir
             .join(spec.playlist_filename)
             .to_string_lossy()
             .into_owned(),
+        "-segment_list_type".into(),
+        "m3u8".into(),
+        "-segment_list_flags".into(),
+        "+live".into(),
+        "-segment_start_number".into(),
+        spec.start_number.to_string(),
     ]);
+    if spec.relative_split_times.is_empty() {
+        args.extend(["-segment_time".into(), "86400".into()]);
+    } else {
+        let joined = spec
+            .relative_split_times
+            .iter()
+            .map(|t| format!("{t:.6}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        args.extend([
+            "-segment_time_delta".into(),
+            "0.05".into(),
+            "-segment_times".into(),
+            joined,
+        ]);
+    }
+    args.push(
+        spec.output_dir
+            .join("seg_%05d.m4s")
+            .to_string_lossy()
+            .into_owned(),
+    );
     args
 }

@@ -244,11 +244,16 @@ fn progressive_snapshot_parser_enforces_complete_lines_and_headers() {
         b"[Script Info]\n[V4+ Styles]\nFormat: Name, Fontname\nStyle: Default,Arial\n";
     assert!(extract_progressive_snapshot(styles_only, "ass").is_none());
 
-    // [Events] + Format without trailing newline is not ready yet.
+    // [Events] + Format without any Dialogue line is NOT ready yet (prevents zero-cue snapshots).
     let no_nl = b"[Script Info]\n[Events]\nFormat: Layer, Start, End, Text";
     assert!(extract_progressive_snapshot(no_nl, "ass").is_none());
+    let bare_format = b"[Script Info]\n[Events]\nFormat: Layer, Start, End, Text\n";
+    assert!(extract_progressive_snapshot(bare_format, "ass").is_none());
+    let format_plus_partial_dialogue =
+        b"[Script Info]\n[Events]\nFormat: Layer, Start, End, Text\nDialogue: 0,0:00:10.00";
+    assert!(extract_progressive_snapshot(format_plus_partial_dialogue, "ass").is_none());
 
-    // Ready once [Events] + Format:\n is present; partial Dialogue line is truncated.
+    // Ready once at least one complete Dialogue line is present; partial trailing line is stripped.
     let with_partial = b"[Script Info]\r\n[Events]\r\nFormat: Layer, Start, End, Text\r\nDialogue: 0,0:00:10.00,0:00:12.00,Default,,0,0,0,,Hi\r\nDialogue: 0,0:00:14";
     let snap = extract_progressive_snapshot(with_partial, "ass").unwrap();
     assert_eq!(
@@ -264,8 +269,13 @@ fn progressive_snapshot_parser_enforces_complete_lines_and_headers() {
         bom_dialogue
     );
 
-    // WebVTT requires WEBVTT header plus a blank-line terminator.
+    // WebVTT requires WEBVTT header plus at least one complete cue block containing `-->`.
     assert!(extract_progressive_snapshot(b"WEBVTT\n", "vtt").is_none());
+    assert!(extract_progressive_snapshot(b"WEBVTT\n\n", "vtt").is_none());
+    assert!(extract_progressive_snapshot(b"WEBVTT\n\nNOTE header comment\n\n", "vtt").is_none());
+    assert!(
+        extract_progressive_snapshot(b"WEBVTT\n\n00:00.000 --> 00:01.000\nHalf", "vtt").is_none()
+    );
     assert!(extract_progressive_snapshot(b"NOTVTT\n\n", "vtt").is_none());
     let partial_vtt = b"WEBVTT\n\n00:00.000 --> 00:01.000\nFirst\n\n00:02.000 --> 00:03.000\nHalf";
     assert_eq!(

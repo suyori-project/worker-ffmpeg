@@ -14,7 +14,7 @@ pub(crate) const MERGED_SUFFIX: &str = ".merged";
 /// Start positions above this threshold run a fast resume-anchored Pass 1
 /// followed by a `0..start+overlap` backfill Pass 2.
 pub(crate) const RESUME_SUBTITLE_THRESHOLD_SECS: f64 = 10.0;
-pub(crate) const RESUME_SUBTITLE_LOOKBACK_SECS: f64 = 10.0;
+pub(crate) const RESUME_SUBTITLE_LOOKBACK_SECS: f64 = 20.0;
 pub(crate) const BACKFILL_OVERLAP_SECS: f64 = 5.0;
 
 /// Extracted subtitle sidecars waiting for FFmpeg to flush final cues.
