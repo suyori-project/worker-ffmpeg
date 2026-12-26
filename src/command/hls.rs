@@ -71,6 +71,10 @@ pub(crate) fn hls_runner_args(
     args.extend(["-map".into(), "0:V:0".into(), "-map".into(), "0:a:0".into()]);
     if video {
         args.extend(encode);
+        // Disable B-frame reordering in fragmented empty_moov HLS transcode so
+        // video PTS matches playlist boundaries and audio/ASS timestamps without
+        // an elst edit list (eliminates +83ms reorder shift + lookahead latency).
+        args.extend(["-bf".into(), "0".into()]);
         args.extend(["-threads".into(), "4".into()]);
         if let Some(kbps) = spec.max_video_bitrate_kbps.filter(|b| *b > 0) {
             args.extend([

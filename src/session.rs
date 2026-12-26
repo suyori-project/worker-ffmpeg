@@ -145,6 +145,18 @@ impl WorkerFfmpegPlugin {
         diag.preserve_hdr_metadata = Some(limits.preserve_hdr_metadata);
         diag.preserve_ass_subtitles = Some(limits.preserve_ass_subtitles);
         let declared_size = req.source_stream.as_option().map_or(0, |s| s.size_bytes);
+        let source_expiry = req
+            .source_stream
+            .as_option()
+            .and_then(|s| s.expires_at.as_option())
+            .and_then(|stamp| {
+                if !(0..=253402300799).contains(&stamp.seconds)
+                    || !(0..1_000_000_000).contains(&stamp.nanos)
+                {
+                    return None;
+                }
+                UNIX_EPOCH.checked_add(Duration::new(stamp.seconds as u64, stamp.nanos as u32))
+            });
         let cache_key = upstream.probe_cache_key();
         let cached = self.inner.probe_cache.get(&cache_key, declared_size).await;
         let cache_hit = cached.is_some();
@@ -219,6 +231,9 @@ impl WorkerFfmpegPlugin {
                 .start_hls_vod(
                     dir,
                     relay,
+                    cache_key,
+                    declared_size,
+                    source_expiry,
                     input,
                     total_duration,
                     req.start_position_seconds,

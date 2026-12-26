@@ -18,7 +18,7 @@ def fixture(path, run, fonts):
         "-f", "ffmetadata", "-i", str(fixtures / "chapters.ffmetadata"),
         "-map", "0:v:0", "-map", "1:a:0", "-map", "2:s:0", "-map", "3:s:0",
         "-map_chapters", "4",
-        "-threads", "2", "-c:v", "libx264", "-preset", "veryfast", "-b:v", "800k",
+        "-threads", "2", "-c:v", "libx264", "-preset", "veryfast", "-b:v", "1600k",
         "-pix_fmt", "yuv420p", "-g", "24", "-keyint_min", "24", "-sc_threshold", "0",
         "-c:a", "aac", "-b:a", "128k",
         "-c:s", "copy",
@@ -39,12 +39,12 @@ def fixture(path, run, fonts):
         "-i", str(path / "prog-remux.mkv"),
         "-map", "0:v:0", "-map", "0:a:0", "-map", "0:s", "-map", "0:t", "-map_chapters", "0",
         "-c", "copy",
-        "-c:v", "libx265", "-preset", "ultrafast", "-b:v", "800k", "-threads:v", "1",
+        "-c:v", "libx265", "-preset", "ultrafast", "-b:v", "1600k", "-threads:v", "1",
         "-x265-params", "log-level=error:pools=none:frame-threads=1:keyint=24:min-keyint=24:scenecut=0",
         "-pix_fmt", "yuv420p10le",
         "-c:a:0", "eac3", "-b:a:0", "192k",
         str(path / "prog-hevc.mkv"))
-    # 72s H.264 + AAC + ASS MKV to test random-access VOD HLS jump to seg_00010.m4s (>60% in).
+    # 72s H.264 + AAC + ASS MKV to test random-access VOD HLS jump to seg_00015.m4s (>80% in).
     run("ffmpeg", "-nostdin", "-v", "error", "-filter_threads", "1",
         "-f", "lavfi", "-i", "testsrc2=duration=72:size=320x180:rate=24",
         "-f", "lavfi", "-i", "sine=frequency=440:duration=72",
@@ -76,30 +76,56 @@ def fixture(path, run, fonts):
 
 def nginx_locations(path, fonts):
     """Emit throttled nginx locations calibrated to ~5s and ~13s media transfers after font headers."""
+    block_size = 512 * 1024
     ttf, otf = fonts()
     font_bytes = ttf.stat().st_size + otf.stat().st_size + 16384
-    blocks = []
-    for name in ("prog-remux.mkv", "prog-audio.mkv", "prog-hevc.mkv"):
-        size = (path / name).stat().st_size
+
+    def block_location(route, filename, target_secs):
+        size = (path / filename).stat().st_size
         media_bytes = max(65536, size - font_bytes)
-        rate = max(32768, media_bytes // 5)
-        blocks.append(f"""    location = /throttled-{name} {{
+        full_rate = max(16384, media_bytes // target_secs)
+        total_blocks = (size + block_size - 1) // block_size
+        unthrottled_head = min(
+            max(1, (font_bytes + 262144 + block_size - 1) // block_size),
+            max(1, total_blocks - 2),
+        )
+        last_block = max(unthrottled_head, total_blocks - 1)
+        unthrottled_starts = [k * block_size for k in range(unthrottled_head)]
+        if last_block > unthrottled_head:
+            unthrottled_starts.append(last_block * block_size)
+        throttled_end = last_block if last_block > unthrottled_head else total_blocks
+        throttled_sizes = [
+            min(block_size, size - k * block_size)
+            for k in range(unthrottled_head, throttled_end)
+        ]
+        # Account for 1-block sequential prefetch (at most 2 middle blocks active concurrently).
+        critical_bytes = max(sum(throttled_sizes[0::2]), sum(throttled_sizes[1::2]), 1)
+        block_rate = max(8192, critical_bytes // target_secs)
+        fast_regex = "|".join(str(offset) for offset in unthrottled_starts)
+        return f"""    location = /{route} {{
         if ($http_x_fixture != worker) {{ return 403; }}
-        limit_rate_after {font_bytes};
-        limit_rate {rate};
-        alias /media/{name};
-    }}""")
+        set $t_after 0;
+        set $t_rate {block_rate};
+        if ($http_range = "") {{
+            set $t_after {font_bytes};
+            set $t_rate {full_rate};
+        }}
+        if ($http_range ~ "^bytes=(?:{fast_regex})-") {{
+            set $t_after {font_bytes};
+            set $t_rate {full_rate};
+        }}
+        limit_rate_after $t_after;
+        limit_rate $t_rate;
+        alias /media/{filename};
+    }}"""
+
+    blocks = [
+        block_location(f"throttled-{name}", name, 5)
+        for name in ("prog-remux.mkv", "prog-audio.mkv", "prog-hevc.mkv")
+    ]
     # Slow transfer (~13s after headers) so waiting range and subtitle requests reliably
     # cross the 8s PROGRESSIVE_WAIT_LIMIT and receive retryable 503 + Retry-After: 1.
-    remux_size = (path / "prog-remux.mkv").stat().st_size
-    remux_media = max(65536, remux_size - font_bytes)
-    slow_rate = max(16384, remux_media // 13)
-    blocks.append(f"""    location = /retry-prog-remux.mkv {{
-        if ($http_x_fixture != worker) {{ return 403; }}
-        limit_rate_after {font_bytes};
-        limit_rate {slow_rate};
-        alias /media/prog-remux.mkv;
-    }}""")
+    blocks.append(block_location("retry-prog-remux.mkv", "prog-remux.mkv", 13))
     return "\n".join(blocks)
 
 
@@ -282,23 +308,23 @@ def check_progressive_video_transcode_and_teardown(stack, dest, engine, fetch, f
     assert b"Styled sample" in fetch(tracks["ass"]["url"])[1]
     stack.stop(result)
 
-    # Random-access VOD HLS jump to seg_00010.m4s on 72s MKV without fetching segments 1..9.
+    # Random-access VOD HLS jump to seg_00015.m4s on 72s MKV without fetching segments 1..14.
     seek_res = stack.start("vod-seek.mkv", container="hls")
     seek_url = seek_res["playlistOrStreamUrl"]
     _, seek_m3u8 = fetch(seek_url)
-    assert b"#EXT-X-PLAYLIST-TYPE:VOD" in seek_m3u8 and b"seg_00010.m4s" in seek_m3u8
+    assert b"#EXT-X-PLAYLIST-TYPE:VOD" in seek_m3u8 and b"seg_00015.m4s" in seek_m3u8
     init_before = fetch(urljoin(seek_url, "init.mp4"))[1]
-    seg10_headers, seg10_bytes = fetch(urljoin(seek_url, "seg_00010.m4s"))
-    assert seg10_headers["Content-Type"] == "video/iso.segment"
-    assert b"moof" in seg10_bytes and b"mdat" in seg10_bytes
+    seg15_headers, seg15_bytes = fetch(urljoin(seek_url, "seg_00015.m4s"))
+    assert seg15_headers["Content-Type"] == "video/iso.segment"
+    assert b"moof" in seg15_bytes and b"mdat" in seg15_bytes
     assert fetch(urljoin(seek_url, "init.mp4"))[1] == init_before
-    jumped = dest / "jumped-seg10.mp4"
-    jumped.write_bytes(init_before + seg10_bytes)
+    jumped = dest / "jumped-seg15.mp4"
+    jumped.write_bytes(init_before + seg15_bytes)
     start_ts = float(subprocess.check_output([
         "ffprobe", "-v", "error", "-select_streams", "v:0",
         "-show_entries", "stream=start_time", "-of", "csv=p=0", str(jumped),
     ], text=True).strip())
-    assert 57.0 <= start_ts <= 63.0, f"expected seg_00010 near 60s, got {start_ts}"
+    assert 57.0 <= start_ts <= 63.0, f"expected seg_00015 near 60s, got {start_ts}"
     assert b"Styled sample" in fetch(seek_res["embeddedSubtitles"][0]["url"])[1]
     stack.stop(seek_res)
     procs = engine("exec", stack.worker, "sh", "-c",

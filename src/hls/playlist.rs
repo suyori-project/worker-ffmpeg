@@ -1,7 +1,7 @@
 //! Upfront VOD HLS playlist synthesis and segment boundary calculation.
 use crate::DEFAULT_HLS_SEGMENT_SECS;
 
-/// Target VOD HLS segment duration in seconds (`6.0s`).
+/// Target VOD HLS segment duration in seconds (`4.0s`).
 pub(crate) const HLS_TARGET_SEGMENT_SECS: f64 = DEFAULT_HLS_SEGMENT_SECS as f64;
 /// Minimum trailing segment duration; shorter tails fold into the prior segment.
 pub(crate) const MIN_FINAL_SEGMENT_SECS: f64 = 0.5;
@@ -189,23 +189,24 @@ mod tests {
 
     #[test]
     fn uniform_grid_folds_tiny_tail_and_renders_complete_vod_playlist() {
-        let folded = VodPlaylist::uniform(12.2, 6.0);
-        assert_eq!(folded.boundaries(), &[0.0, 6.0, 12.2]);
+        assert_eq!(HLS_TARGET_SEGMENT_SECS, 4.0);
+        let folded = VodPlaylist::uniform(8.2, HLS_TARGET_SEGMENT_SECS);
+        assert_eq!(folded.boundaries(), &[0.0, 4.0, 8.2]);
         assert_eq!(folded.segment_count(), 2);
-        assert_eq!(folded.target_duration(), 7);
+        assert_eq!(folded.target_duration(), 5);
         assert!(folded.m3u8().contains("#EXT-X-VERSION:7"));
         assert!(folded.m3u8().contains("#EXT-X-PLAYLIST-TYPE:VOD"));
         assert!(folded.m3u8().contains("#EXT-X-INDEPENDENT-SEGMENTS"));
         assert!(folded.m3u8().contains("#EXT-X-MAP:URI=\"init.mp4\""));
-        assert!(folded.m3u8().contains("#EXTINF:6.000000,\nseg_00000.m4s\n"));
-        assert!(folded.m3u8().contains("#EXTINF:6.200000,\nseg_00001.m4s\n"));
+        assert!(folded.m3u8().contains("#EXTINF:4.000000,\nseg_00000.m4s\n"));
+        assert!(folded.m3u8().contains("#EXTINF:4.200000,\nseg_00001.m4s\n"));
         assert!(folded.m3u8().ends_with("#EXT-X-ENDLIST\n"));
 
-        let kept = VodPlaylist::uniform(12.5, 6.0);
-        assert_eq!(kept.boundaries(), &[0.0, 6.0, 12.0, 12.5]);
+        let kept = VodPlaylist::uniform(8.5, HLS_TARGET_SEGMENT_SECS);
+        assert_eq!(kept.boundaries(), &[0.0, 4.0, 8.0, 8.5]);
         assert_eq!(kept.segment_count(), 3);
 
-        let short = VodPlaylist::uniform(3.25, 6.0);
+        let short = VodPlaylist::uniform(3.25, HLS_TARGET_SEGMENT_SECS);
         assert_eq!(short.boundaries(), &[0.0, 3.25]);
         assert_eq!(short.segment_count(), 1);
     }
@@ -213,31 +214,38 @@ mod tests {
     #[test]
     fn greedy_keyframe_grouping_aligns_boundaries_and_clamps_resume_position() {
         let keyframes = [0.0, 2.5, 5.0, 7.5, 10.0, 14.0, 19.5, 24.0, 29.8];
-        let playlist = VodPlaylist::from_keyframes(30.0, &keyframes, 6.0);
-        // 0 -> 7.5 (7.5s), 7.5 -> 14.0 (6.5s), 14.0 -> 24.0 (10.0s), 24.0 -> 30.0 (6.0s; 29.8 folded)
-        assert_eq!(playlist.boundaries(), &[0.0, 7.5, 14.0, 24.0, 30.0]);
-        assert_eq!(playlist.target_duration(), 10);
+        let playlist = VodPlaylist::from_keyframes(30.0, &keyframes, HLS_TARGET_SEGMENT_SECS);
+        // 0 -> 5.0 (5.0s), 5.0 -> 10.0 (5.0s), 10.0 -> 14.0 (4.0s), 14.0 -> 19.5 (5.5s),
+        // 19.5 -> 24.0 (4.5s), 24.0 -> 30.0 (6.0s; 29.8 folded)
+        assert_eq!(
+            playlist.boundaries(),
+            &[0.0, 5.0, 10.0, 14.0, 19.5, 24.0, 30.0]
+        );
+        assert_eq!(playlist.target_duration(), 6);
         assert_eq!(playlist.segment_for_position(0.0), 0);
-        assert_eq!(playlist.segment_for_position(7.4), 0);
-        assert_eq!(playlist.segment_for_position(7.5), 1);
-        assert_eq!(playlist.segment_for_position(15.0), 2);
-        assert_eq!(playlist.segment_for_position(999.0), 3);
+        assert_eq!(playlist.segment_for_position(4.9), 0);
+        assert_eq!(playlist.segment_for_position(5.0), 1);
+        assert_eq!(playlist.segment_for_position(15.0), 3);
+        assert_eq!(playlist.segment_for_position(999.0), 5);
 
         // segment_seek_target: 0.0 for idx 0; safe intra-GOP midpoint capped at +0.5s otherwise.
         assert_eq!(playlist.segment_seek_target(0), 0.0);
-        // boundaries[1] = 7.5, next keyframe = 10.0 (gap 2.5 -> +0.5 => 8.0).
-        assert!((playlist.segment_seek_target(1) - 8.0).abs() < 1e-6);
-        // boundaries[2] = 14.0, next keyframe = 19.5 (gap 5.5 -> +0.5 => 14.5).
-        assert!((playlist.segment_seek_target(2) - 14.5).abs() < 1e-6);
+        // boundaries[1] = 5.0, next keyframe = 7.5 (gap 2.5 -> +0.5 => 5.5).
+        assert!((playlist.segment_seek_target(1) - 5.5).abs() < 1e-6);
+        // boundaries[3] = 14.0, next keyframe = 19.5 (gap 5.5 -> +0.5 => 14.5).
+        assert!((playlist.segment_seek_target(3) - 14.5).abs() < 1e-6);
         // Tight intra-GOP keyframe spacing (< 1.0s) uses half the gap so it never crosses next_kf.
-        let tight = VodPlaylist::from_keyframes(20.0, &[0.0, 6.0, 6.4, 12.5], 6.0);
-        assert_eq!(tight.boundaries(), &[0.0, 6.0, 12.5, 20.0]);
-        assert!((tight.segment_seek_target(1) - 6.2).abs() < 1e-6);
+        let tight =
+            VodPlaylist::from_keyframes(20.0, &[0.0, 4.0, 4.4, 8.5], HLS_TARGET_SEGMENT_SECS);
+        assert_eq!(tight.boundaries(), &[0.0, 4.0, 8.5, 20.0]);
+        assert!((tight.segment_seek_target(1) - 4.2).abs() < 1e-6);
 
         // relative_split_times: internal splits relative to boundaries[start_idx]; empty for final segment.
-        assert_eq!(playlist.relative_split_times(0), vec![7.5, 14.0, 24.0]);
-        assert_eq!(playlist.relative_split_times(1), vec![6.5, 16.5]);
-        assert_eq!(playlist.relative_split_times(2), vec![10.0]);
-        assert!(playlist.relative_split_times(3).is_empty());
+        assert_eq!(
+            playlist.relative_split_times(0),
+            vec![5.0, 10.0, 14.0, 19.5, 24.0]
+        );
+        assert_eq!(playlist.relative_split_times(2), vec![4.0, 9.5, 14.0]);
+        assert!(playlist.relative_split_times(5).is_empty());
     }
 }

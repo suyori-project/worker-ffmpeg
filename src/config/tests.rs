@@ -14,7 +14,7 @@ fn default_output_budget_supports_multi_gib_episodes() {
     assert_eq!(RECOMMENDED_MIN_OUTPUT_BYTES, 1024 * 1024 * 1024);
     assert_eq!(cfg.idle_timeout_secs, DEFAULT_IDLE_TIMEOUT_SECS);
     assert_eq!(DEFAULT_IDLE_TIMEOUT_SECS, 300);
-    assert_eq!(DEFAULT_HLS_SEGMENT_SECS, 6);
+    assert_eq!(DEFAULT_HLS_SEGMENT_SECS, 4);
     assert!(!cfg.is_output_budget_low());
     assert!(cfg.validate().is_ok());
 

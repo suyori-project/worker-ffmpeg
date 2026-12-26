@@ -312,10 +312,11 @@ fn hls_runner_args_preserve_timestamps_hevc_tag_and_exact_segment_boundaries() {
             .windows(2)
             .any(|w| w == ["-output_ts_offset", "60.000000"])
     );
+    assert!(transcode_args.windows(2).any(|w| w == ["-bf", "0"]));
     assert!(
         transcode_args
             .windows(2)
-            .any(|w| w == ["-force_key_frames", "expr:gte(t,n_forced*6)"])
+            .any(|w| w == ["-force_key_frames", "expr:gte(t,n_forced*4)"])
     );
     assert!(
         transcode_args
