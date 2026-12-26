@@ -916,6 +916,7 @@ async fn premature_eof_rejects_mfra_and_truncated_segment_returns_503_and_recove
     let ffmpeg_shim = temp.path().join("ffmpeg-shim");
     let order_log = temp.path().join("spawn_order.log");
     let run_count = temp.path().join("run_count.txt");
+    let trigger_eof = temp.path().join("trigger_eof");
 
     write_exec(
         &ffprobe_shim,
@@ -1010,8 +1011,11 @@ if start_num == 0:
     (out_dir / "init.mp4").write_bytes(build_init())
     (out_dir / "seg_00000.m4s").write_bytes(build_seg(96))
     seg_list.write_text("#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:4.0,\nseg_00000.m4s\n")
-    # Wait briefly so start_initial returns while gen_0 is still running.
-    time.sleep(0.35)
+    # Wait deterministically for the test to enter ensure_segment(1) before emitting premature EOF.
+    trigger = pathlib.Path({trigger_eof:?})
+    deadline = time.monotonic() + 5.0
+    while not trigger.exists() and time.monotonic() < deadline:
+        time.sleep(0.02)
     # Simulate premature upstream EOF: truncated 1-frame seg_00001 + 24-byte mfra seg_00002, exit 0!
     (out_dir / "seg_00001.m4s").write_bytes(build_seg(1))
     (out_dir / "seg_00002.m4s").write_bytes(build_mfra_only())
@@ -1100,14 +1104,20 @@ time.sleep(5)
         "expected subtitle_pass1 to spawn after seg_00000 was created, got:\n{order}"
     );
 
-    // Immediately request seg_00001.m4s while gen_0 is still alive:
-    // gen_0 emits truncated 1-frame seg_00001 + 24-byte mfra seg_00002 and exits 0 prematurely!
+    // Request seg_00001.m4s while gen_0 is guaranteed alive, then release gen_0 to emit
+    // truncated 1-frame seg_00001 + 24-byte mfra seg_00002 and exit 0 prematurely!
     // Supervisor MUST delete BOTH invalid/truncated segments and return retryable 503 (NEVER 200 or 404)!
+    let trigger_path = trigger_eof.clone();
+    let release = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let _ = std::fs::write(&trigger_path, b"go");
+    });
     let first_seg1 = http
         .get(format!("{base_url}seg_00001.m4s"))
         .send()
         .await
         .unwrap();
+    let _ = release.await;
     assert_eq!(
         first_seg1.status(),
         StatusCode::SERVICE_UNAVAILABLE,

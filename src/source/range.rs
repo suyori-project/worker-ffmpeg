@@ -77,6 +77,7 @@ impl Upstream {
         let tail_mp4 = unindexed_media_end(&prefix)
             .is_some_and(|next| next > prefix.len() as u64 && next <= size.saturating_sub(8));
         let mut opening = Some(if tail_mp4 { prefix } else { fetched.clone() });
+        let mut budget_truncated = false;
         let (tx, mut reads) = mpsc::channel(1);
         let router = Router::new()
             .route("/input", get(read_range))
@@ -87,7 +88,15 @@ impl Upstream {
         loop {
             tokio::select! {
                 result = &mut probe => {
-                    let mut probe = result?;
+                    let mut probe = match result {
+                        Ok(probe) => probe,
+                        Err(_) if budget_truncated => {
+                            return Err(ConnectError::resource_exhausted(
+                                "probe range budget exhausted",
+                            ));
+                        }
+                        Err(err) => return Err(err),
+                    };
                     if webm {
                         probe.identify_webm();
                     }
@@ -113,6 +122,14 @@ impl Upstream {
                         continue;
                     }
                     if read.start < fetched.len() as u64 {
+                        if read.start > 0 {
+                            if budget.requests == 0 {
+                                return Err(ConnectError::resource_exhausted(
+                                    "probe range budget exhausted",
+                                ));
+                            }
+                            budget.requests -= 1;
+                        }
                         let avail_end = read.end.min(fetched.len() as u64 - 1);
                         let body = fetched.slice(read.start as usize..=avail_end as usize);
                         let remaining = if avail_end >= read.end {
@@ -124,6 +141,9 @@ impl Upstream {
                         continue;
                     }
                     let body = self.fetch(&client, &mut budget, read.start, read.end).await?;
+                    if budget.bytes == 0 || budget.requests == 0 {
+                        budget_truncated = true;
+                    }
                     let _ = read.reply.send((body, budget.bytes));
                 }
             }

@@ -155,8 +155,15 @@ async fn supervise_runner(
 
         // Advance ready segments strictly from gen_N.m3u8 (appended only after
         // FFmpeg closes seg_XXXXX.m4s) with ISO-BMFF structural validation.
-        let (newly_ready, progressed) =
-            sync_listed_segments(&dir, generation, &mut local_ready, &mut highest_ready).await;
+        let (newly_ready, progressed) = sync_listed_segments(
+            &dir,
+            generation,
+            &playlist,
+            init_video.as_ref(),
+            &mut local_ready,
+            &mut highest_ready,
+        )
+        .await;
 
         let (last_req, idle_elapsed, closed, evicted) = {
             let mut guard = state.lock().await;
@@ -245,8 +252,15 @@ async fn handle_runner_exit(
     // Re-parse gen_N.m3u8 for any newly closed segments (validating ISO-BMFF
     // boxes and deleting empty/24-byte mfra-only files immediately), without
     // publishing to shared state until the premature-EOF check completes.
-    let (mut final_new, _) =
-        sync_listed_segments(dir, generation, local_ready, highest_ready).await;
+    let (mut final_new, _) = sync_listed_segments(
+        dir,
+        generation,
+        playlist,
+        init_video,
+        local_ready,
+        highest_ready,
+    )
+    .await;
     let premature_eof = highest_ready.is_none_or(|h| h < last_playlist_idx);
     let mut rejected_idx: Option<usize> = None;
 
@@ -338,10 +352,18 @@ async fn finish_runner_cleanup(
 async fn sync_listed_segments(
     dir: &Path,
     generation: u64,
+    playlist: &VodPlaylist,
+    init_video: Option<&InitVideoTrack>,
     local_ready: &mut HashSet<usize>,
     highest_ready: &mut Option<usize>,
 ) -> (Vec<usize>, bool) {
-    let listed = listed_ready_segments_skipping(dir, generation, Some(local_ready)).await;
+    let listed = listed_ready_segments_checked(
+        dir,
+        generation,
+        Some(local_ready),
+        Some((playlist, init_video)),
+    )
+    .await;
     let mut newly_ready = Vec::new();
     for idx in listed {
         if local_ready.insert(idx) {
@@ -357,13 +379,14 @@ async fn sync_listed_segments(
 /// `seg_XXXXX.m4s` file exists and passes strict ISO-BMFF fMP4 validation.
 /// Listed files that fail validation are deleted from disk and excluded.
 pub(crate) async fn listed_ready_segments(dir: &Path, generation: u64) -> Vec<usize> {
-    listed_ready_segments_skipping(dir, generation, None).await
+    listed_ready_segments_checked(dir, generation, None, None).await
 }
 
-async fn listed_ready_segments_skipping(
+async fn listed_ready_segments_checked(
     dir: &Path,
     generation: u64,
     already_validated: Option<&HashSet<usize>>,
+    truncation_ctx: Option<(&VodPlaylist, Option<&InitVideoTrack>)>,
 ) -> Vec<usize> {
     let playlist_path = dir.join(format!("gen_{generation}.m3u8"));
     let Ok(contents) = tokio::fs::read_to_string(&playlist_path).await else {
@@ -384,17 +407,27 @@ async fn listed_ready_segments_skipping(
         if already_validated.is_some_and(|set| set.contains(&idx)) {
             continue;
         }
-        if segment_file_valid_fmp4(dir, idx).await {
+        let path = dir.join(format!("seg_{idx:05}.m4s"));
+        let valid = match inspect_segment_file(&path).await {
+            None => false,
+            Some(stats) => match truncation_ctx {
+                Some((playlist, init_video))
+                    if idx < playlist.segment_count().saturating_sub(1) =>
+                {
+                    let expected = playlist.segment_duration(idx).unwrap_or(0.0);
+                    !is_truncated_premature_segment(&stats, expected, init_video)
+                }
+                _ => true,
+            },
+        };
+        if valid {
             ready.push(idx);
-        } else {
-            let path = dir.join(format!("seg_{idx:05}.m4s"));
-            if tokio::fs::remove_file(&path).await.is_ok() {
-                tracing::warn!(
-                    generation,
-                    segment_idx = idx,
-                    "removed invalid HLS segment failed ISO-BMFF validation"
-                );
-            }
+        } else if tokio::fs::remove_file(&path).await.is_ok() {
+            tracing::warn!(
+                generation,
+                segment_idx = idx,
+                "removed invalid or truncated HLS segment failed ISO-BMFF validation"
+            );
         }
     }
     ready
