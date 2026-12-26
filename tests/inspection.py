@@ -87,17 +87,21 @@ def ranges(stack, engine, name, size):
 
 
 def check_ranges(rows, size):
-    assert 2 <= len(rows) <= 128
+    assert 1 <= len(rows) <= 128
     total = 0
     offsets = []
     for row in rows:
         match = re.fullmatch(r"206 bytes=(\d+)-(\d+) (\d+)", row)
-        assert match
+        assert match, row
         start, end, sent = map(int, match.groups())
-        assert 0 <= start <= end < size and 0 < end - start + 1 == sent <= 1 << 20
+        clamped_end = min(end, size - 1)
+        assert 0 <= start <= clamped_end < size and 0 < clamped_end - start + 1 == sent <= 1 << 20
         total += sent
         offsets.append(start)
-    assert total <= (size * 15) // 16 and total <= 64 << 20
+    if size > 512 << 10:
+        assert total <= (size * 15) // 16 and total <= 64 << 20
+    else:
+        assert len(rows) == 1 and total == size
     return offsets
 
 
@@ -116,17 +120,21 @@ def inspect_short_mp4s(stack, path, engine):
     names.append("clip-oversize")
     stack.rpc("ProbeMedia", request(names[-1]), "resource_exhausted")
     groups = []
-    # Each inspection starts with the charged one-byte length request.
+    # Each inspection starts with the single 512 KiB opening range request.
     for row in engine("exec", stack.origin, "cat", "/tmp/clip-ranges").splitlines():
-        if row == "206 bytes=0-0 1":
+        if row.startswith("206 bytes=0-524287 "):
             groups.append([])
         groups[-1].append(row)
     for name, rows in zip(names, groups, strict=True):
         file = path / name
-        offsets = check_ranges(rows, file.stat().st_size)
+        size = file.stat().st_size
+        offsets = check_ranges(rows, size)
         if name.startswith("clip-tail"):
-            index = file.read_bytes().index(b"moov") - 4
-            assert offsets[:3] == [0, 0, index] and any(0 < i < index for i in offsets[3:])
+            if size > 512 << 10:
+                index = file.read_bytes().index(b"moov") - 4
+                assert offsets[:2] == [0, index] and any(0 < i < index for i in offsets[2:])
+            else:
+                assert offsets == [0]
     stack.empty()
     print(f"PASS {len(names) - 1} bounded fast-start and tail-indexed MP4 probes, "
           "5.1 AAC and over-budget refusal")
@@ -158,8 +166,12 @@ def inspect(stack, path, engine):
     ranges(stack, engine, "short", (path / "short.mkv").stat().st_size)
     mp4 = stack.rpc("ProbeMedia", request("tail.mp4"))
     assert mp4["container"] == "mp4" and mp4["audioTracks"][0]["codec"] == "aac"
-    offsets = ranges(stack, engine, "tail", (path / "tail.mp4").stat().st_size)
-    assert any(a > b for a, b in zip(offsets, offsets[1:]))
+    tail_size = (path / "tail.mp4").stat().st_size
+    offsets = ranges(stack, engine, "tail", tail_size)
+    if tail_size > 512 << 10:
+        assert any(a > b for a, b in zip(offsets, offsets[1:]))
+    else:
+        assert offsets == [0]
     print("PASS tail-indexed MP4 backward seek and short MKV with a large attachment")
     inspect_short_mp4s(stack, path, engine)
     hdr = stack.rpc("ProbeMedia", request("hdr.mkv"))

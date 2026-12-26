@@ -163,6 +163,26 @@ impl WorkerFfmpegPlugin {
         diag.probe_cache_hit = Some(cache_hit);
         self.inner.metrics.observe_probe_cache(cache_hit);
         let relay = Arc::new(upstream.relay().await?);
+        let may_use_hls = client
+            .direct_containers
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case("hls"));
+        let speculative_keyframes = if cached.is_none()
+            && may_use_hls
+            && self
+                .inner
+                .probe_cache
+                .get_keyframes(&cache_key, declared_size)
+                .await
+                .is_none()
+        {
+            let port = relay.port;
+            Some(AbortOnDrop::new(tokio::spawn(async move {
+                crate::hls::keyframes::extract_keyframes_from_relay(port).await
+            })))
+        } else {
+            None
+        };
         let input = match cached {
             Some(probe) => probe,
             None => Arc::new(Probe::source(cfg, relay.port).await?),
@@ -234,6 +254,7 @@ impl WorkerFfmpegPlugin {
                     cache_key,
                     declared_size,
                     source_expiry,
+                    speculative_keyframes,
                     input,
                     total_duration,
                     req.start_position_seconds,
@@ -247,6 +268,7 @@ impl WorkerFfmpegPlugin {
                 )
                 .await;
         }
+        drop(speculative_keyframes);
         self.start_progressive(
             dir,
             relay,
@@ -262,6 +284,26 @@ impl WorkerFfmpegPlugin {
             permit,
         )
         .await
+    }
+}
+
+pub(super) struct AbortOnDrop<T>(Option<tokio::task::JoinHandle<T>>);
+
+impl<T> AbortOnDrop<T> {
+    fn new(handle: tokio::task::JoinHandle<T>) -> Self {
+        Self(Some(handle))
+    }
+
+    pub(super) async fn join(mut self) -> Option<T> {
+        self.0.take()?.await.ok()
+    }
+}
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
     }
 }
 

@@ -25,7 +25,7 @@ use crate::{
     trickplay::{Preview, Video},
 };
 
-use super::{Session, expiry_timestamp, spawn_ffmpeg, startup};
+use super::{AbortOnDrop, Session, expiry_timestamp, spawn_ffmpeg, startup};
 
 impl WorkerFfmpegPlugin {
     #[allow(clippy::too_many_arguments)]
@@ -36,6 +36,7 @@ impl WorkerFfmpegPlugin {
         cache_key: ProbeCacheKey,
         declared_size: u64,
         source_expiry: Option<SystemTime>,
+        speculative_keyframes: Option<AbortOnDrop<Option<Vec<f64>>>>,
         input: Arc<Probe>,
         total_duration: f64,
         start_position_seconds: f64,
@@ -49,6 +50,7 @@ impl WorkerFfmpegPlugin {
     ) -> Result<StartTransformSessionResponse, ConnectError> {
         let cfg = &self.inner.config;
         let playlist = if plan.planned_mode == DeliveryMode::DELIVERY_MODE_VIDEO_TRANSCODE {
+            drop(speculative_keyframes);
             VodPlaylist::uniform(total_duration, HLS_TARGET_SEGMENT_SECS)
         } else {
             let kfs = match self
@@ -57,9 +59,15 @@ impl WorkerFfmpegPlugin {
                 .get_keyframes(&cache_key, declared_size)
                 .await
             {
-                Some(cached) => cached,
+                Some(cached) => {
+                    drop(speculative_keyframes);
+                    cached
+                }
                 None => {
-                    let extracted = keyframes::extract_keyframes_from_relay(relay.port).await;
+                    let extracted = match speculative_keyframes {
+                        Some(handle) => handle.join().await.flatten(),
+                        None => keyframes::extract_keyframes_from_relay(relay.port).await,
+                    };
                     let shared = extracted.as_deref().map(Arc::<[f64]>::from);
                     self.inner
                         .probe_cache
@@ -99,18 +107,7 @@ impl WorkerFfmpegPlugin {
                     start_position_seconds,
                 ),
             });
-        let mut subtitle_process = if decouple_subtitles {
-            let args =
-                subtitle_pass1_args(relay.port, dir.path(), &extraction, start_position_seconds);
-            Some(Running::new(
-                spawn_ffmpeg(&cfg.ffmpeg_bin, &args, "ffmpeg subtitle")?,
-                relay.clone(),
-            ))
-        } else {
-            None
-        };
-
-        let (hls_session, warm_seg_path) = match HlsSession::start_initial(
+        let (hls_session, warm_seg_path) = HlsSession::start_initial(
             playlist,
             warm_idx,
             dir.path().to_owned(),
@@ -122,16 +119,7 @@ impl WorkerFfmpegPlugin {
             params,
             &extraction,
         )
-        .await
-        {
-            Ok(started) => started,
-            Err(err) => {
-                if let Some(mut sub) = subtitle_process {
-                    sub.terminate().await;
-                }
-                return Err(err);
-            }
-        };
+        .await?;
 
         let produced = match Probe::output_ready(
             cfg,
@@ -146,9 +134,6 @@ impl WorkerFfmpegPlugin {
             Ok(p) => p,
             Err(err) => {
                 hls_session.close().await;
-                if let Some(mut sub) = subtitle_process {
-                    sub.terminate().await;
-                }
                 return Err(err);
             }
         };
@@ -163,9 +148,6 @@ impl WorkerFfmpegPlugin {
             Ok(out) => out,
             Err(err) => {
                 hls_session.close().await;
-                if let Some(mut sub) = subtitle_process {
-                    sub.terminate().await;
-                }
                 return Err(err);
             }
         };
@@ -177,11 +159,24 @@ impl WorkerFfmpegPlugin {
             Ok(pub_fonts) => pub_fonts,
             Err(err) => {
                 hls_session.close().await;
-                if let Some(mut sub) = subtitle_process {
-                    sub.terminate().await;
-                }
                 return Err(err);
             }
+        };
+        // Defer subtitle extraction spawn until after `init.mp4` + initial segment
+        // verification succeed so Pass 1 does not contend for upstream bandwidth
+        // and CPU during initial playback startup.
+        let mut subtitle_process = if decouple_subtitles {
+            let args =
+                subtitle_pass1_args(relay.port, dir.path(), &extraction, start_position_seconds);
+            match spawn_ffmpeg(&cfg.ffmpeg_bin, &args, "ffmpeg subtitle") {
+                Ok(child) => Some(Running::new(child, relay.clone())),
+                Err(err) => {
+                    hls_session.close().await;
+                    return Err(err);
+                }
+            }
+        } else {
+            None
         };
         let (embedded_subtitles, pending_subtitles) =
             extraction.prepare_subtitles(&id, &base, fonts);

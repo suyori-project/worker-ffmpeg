@@ -112,6 +112,11 @@ impl VodPlaylist {
         (idx < self.segment_count()).then(|| self.boundaries[idx])
     }
 
+    pub(crate) fn segment_duration(&self, idx: usize) -> Option<f64> {
+        (idx < self.segment_count())
+            .then(|| (self.boundaries[idx + 1] - self.boundaries[idx]).max(0.0))
+    }
+
     /// Safe intra-GOP seek target for `-noaccurate_seek -ss` so Matroska/MP4
     /// stream-copy seeks always land on the exact keyframe at `boundaries[idx]`
     /// despite B-frame reorder delay (`bf=3..8`).

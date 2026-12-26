@@ -1,14 +1,18 @@
-//! Bounded in-memory aligned block cache with singleflight coalescing and
-//! 1-block sequential read-ahead for the session loopback relay.
+//! Hybrid bounded head/tail block cache with singleflight coalescing for small
+//! random-access reads and single-stream pass-through with passive head-cache
+//! teeing for large or open-ended sequential reads.
 //!
-//! Keeps upstream URLs and credentials out of logs and responses, falls back
-//! transparently to streaming pass-through when upstream does not support HTTP
-//! byte ranges, and prioritizes keeping head/tail container metadata blocks
+//! Keeps upstream URLs and credentials out of logs and responses, retries
+//! transient upstream failures with bounded backoff honoring `Retry-After` and
+//! relay shutdown, falls back transparently to pass-through when upstream does
+//! not support HTTP byte ranges, and keeps head/tail container metadata blocks
 //! pinned across seeks.
 use std::collections::{HashMap, VecDeque};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
+use std::time::Duration;
 
-use futures_util::{StreamExt, stream};
+use futures_util::{Stream, StreamExt, stream};
 use reqwest::Client;
 use suyori_plugin_sdk::axum::{
     body::{Body, Bytes},
@@ -24,14 +28,25 @@ use super::Upstream;
 pub(crate) const BLOCK_SIZE: u64 = 512 * 1024;
 /// Per-session block cache memory budget (64 MiB = 128 aligned blocks).
 pub(crate) const MAX_CACHE_BYTES: usize = 64 * 1024 * 1024;
-/// Leading blocks kept pinned ahead of middle blocks (first 8 MiB: EBML/SeekHead/Tracks/Attachments).
-pub(crate) const HEAD_PIN_BLOCKS: u64 = 16;
+/// Leading blocks kept pinned ahead of middle blocks (first 16 MiB: EBML/SeekHead/Tracks/Fonts).
+pub(crate) const HEAD_PIN_BLOCKS: u64 = 32;
 /// Trailing blocks kept pinned ahead of middle blocks (last 2 MiB: Cues/moov).
 pub(crate) const TAIL_PIN_BLOCKS: u64 = 4;
+/// Upper bound for aligned block-cached bounded reads (2 MiB). Larger or
+/// open-ended sequential reads stream continuously after any cached prefix.
+pub(crate) const MAX_BLOCK_CACHED_RANGE_BYTES: u64 = 2 * 1024 * 1024;
 
 const MAX_CONCURRENT_PREFETCHES: usize = 2;
 const RECENT_BLOCK_WINDOW: usize = 8;
 const MAX_SUBCHUNKS_PER_BLOCK: usize = 8;
+const MAX_STREAM_CONTINUATIONS: usize = 64;
+
+const MAX_TRANSIENT_RETRIES: usize = 2;
+const RETRY_BACKOFF_MS: [u64; MAX_TRANSIENT_RETRIES] = [250, 750];
+const MIN_RETRY_AFTER: Duration = Duration::from_millis(250);
+const MAX_RETRY_AFTER: Duration = Duration::from_millis(2000);
+
+type UpstreamByteStream = Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>;
 
 /// Tunable cache geometry (production uses `Default`).
 #[derive(Debug, Clone, Copy)]
@@ -40,6 +55,7 @@ pub(crate) struct CacheConfig {
     pub max_cache_bytes: usize,
     pub head_pin_blocks: u64,
     pub tail_pin_blocks: u64,
+    pub max_block_cached_range_bytes: u64,
 }
 
 impl Default for CacheConfig {
@@ -49,6 +65,7 @@ impl Default for CacheConfig {
             max_cache_bytes: MAX_CACHE_BYTES,
             head_pin_blocks: HEAD_PIN_BLOCKS,
             tail_pin_blocks: TAIL_PIN_BLOCKS,
+            max_block_cached_range_bytes: MAX_BLOCK_CACHED_RANGE_BYTES,
         }
     }
 }
@@ -75,6 +92,22 @@ struct BlockEntry {
 enum FetchError {
     BadGateway,
     RangeUnsupported,
+}
+
+enum StreamOpenError {
+    BadGateway,
+    RangeUnsupported(reqwest::Response),
+}
+
+struct OpenedStream {
+    stream: UpstreamByteStream,
+    segment_end: u64,
+}
+
+struct StreamingIntent {
+    is_range: bool,
+    start: u64,
+    explicit_end: Option<u64>,
 }
 
 struct Inflight {
@@ -139,8 +172,136 @@ impl Drop for InflightGuard {
     }
 }
 
-/// Per-relay bounded aligned block cache with singleflight coalescing and
-/// best-effort 1-block sequential read-ahead.
+/// Passively accumulates complete aligned blocks falling inside the pinned head
+/// region (`0..head_pin_blocks * block_size`) while a single continuous upstream
+/// response streams through, warming the head cache with zero extra requests.
+struct HeadCacheTee {
+    cache: Arc<BlockCache>,
+    total_size: u64,
+    total_blocks: u64,
+    head_limit: u64,
+    active_block: Option<u64>,
+    expected_offset: u64,
+    buf: Vec<u8>,
+}
+
+impl HeadCacheTee {
+    fn new(cache: Arc<BlockCache>, total_size: u64) -> Self {
+        let block_size = cache.config.block_size;
+        let total_blocks = total_size.div_ceil(block_size);
+        let head_limit = cache
+            .config
+            .head_pin_blocks
+            .saturating_mul(block_size)
+            .min(total_size);
+        Self {
+            cache,
+            total_size,
+            total_blocks,
+            head_limit,
+            active_block: None,
+            expected_offset: 0,
+            buf: Vec::new(),
+        }
+    }
+
+    fn observe(&mut self, chunk_start: u64, chunk: &[u8]) {
+        if chunk.is_empty() || chunk_start >= self.head_limit {
+            return;
+        }
+        let block_size = self.cache.config.block_size;
+        let chunk_end = chunk_start.saturating_add(chunk.len() as u64);
+        let effective_end = chunk_end.min(self.head_limit);
+        let interesting_len = (effective_end - chunk_start) as usize;
+        let slice = &chunk[..interesting_len];
+
+        let mut pos = chunk_start;
+        let mut idx = 0usize;
+        while idx < slice.len() {
+            let block_idx = pos / block_size;
+            let block_start = block_idx.saturating_mul(block_size);
+            let block_len = self.total_size.saturating_sub(block_start).min(block_size) as usize;
+            if block_len == 0 {
+                break;
+            }
+            let block_end = block_start.saturating_add(block_len as u64);
+            let avail_in_block = (block_end - pos) as usize;
+            let take = avail_in_block.min(slice.len() - idx);
+
+            if self.active_block == Some(block_idx) && self.expected_offset == pos {
+                self.buf.extend_from_slice(&slice[idx..idx + take]);
+                pos += take as u64;
+                idx += take;
+                self.expected_offset = pos;
+                if self.buf.len() == block_len {
+                    let completed = Bytes::from(std::mem::take(&mut self.buf));
+                    self.active_block = None;
+                    self.commit_block(block_idx, completed);
+                }
+                continue;
+            }
+
+            // Reset any stale partial accumulation before starting/skipping a new block.
+            self.active_block = None;
+            self.buf.clear();
+
+            if pos == block_start {
+                if self.is_already_cached(block_idx) {
+                    pos += take as u64;
+                    idx += take;
+                    continue;
+                }
+                if take == block_len {
+                    self.commit_block(block_idx, Bytes::copy_from_slice(&slice[idx..idx + take]));
+                } else {
+                    self.buf = Vec::with_capacity(block_len);
+                    self.buf.extend_from_slice(&slice[idx..idx + take]);
+                    self.active_block = Some(block_idx);
+                    self.expected_offset = pos + take as u64;
+                }
+                pos += take as u64;
+                idx += take;
+            } else {
+                // Stream started mid-block: skip to the next aligned block boundary
+                // so partial blocks are never inserted into the cache.
+                pos += take as u64;
+                idx += take;
+            }
+        }
+    }
+
+    fn is_already_cached(&self, block_idx: u64) -> bool {
+        lock_unpoisoned(&self.cache.inner)
+            .blocks
+            .contains_key(&block_idx)
+    }
+
+    fn commit_block(&self, block_idx: u64, data: Bytes) {
+        let mut state = lock_unpoisoned(&self.cache.inner);
+        if !state.blocks.contains_key(&block_idx) {
+            insert_block(
+                &mut state,
+                block_idx,
+                data,
+                self.total_blocks,
+                &self.cache.config,
+            );
+        }
+    }
+}
+
+struct HybridStreamState {
+    cache: Arc<BlockCache>,
+    total_size: u64,
+    prefix_chunks: VecDeque<Bytes>,
+    cursor: u64,
+    target_end: u64,
+    active: Option<OpenedStream>,
+    continuations: usize,
+    tee: HeadCacheTee,
+}
+
+/// Per-relay hybrid aligned block cache + continuous pass-through stream.
 pub(crate) struct BlockCache {
     client: Client,
     upstream: Upstream,
@@ -224,9 +385,121 @@ impl BlockCache {
             return self.discover_via_head(init_guard, &request_headers).await;
         }
 
-        // Probe the aligned block needed by this first GET so discovery and the
-        // first block read complete in a single upstream RTT.
+        if let Some(intent) = parse_streaming_discovery_intent(
+            &request_headers,
+            self.config.max_block_cached_range_bytes,
+        ) {
+            return self
+                .discover_streaming(init_guard, intent, &request_headers)
+                .await;
+        }
+
         let initial_block = initial_probe_block(&request_headers, self.config.block_size);
+        self.discover_via_block(init_guard, initial_block, &request_headers)
+            .await
+    }
+
+    async fn discover_streaming(
+        self: &Arc<Self>,
+        init_guard: tokio::sync::MutexGuard<'_, ()>,
+        intent: StreamingIntent,
+        request_headers: &HeaderMap,
+    ) -> Result<Response, StatusCode> {
+        let range_header = match intent.explicit_end {
+            Some(end) => format!("bytes={}-{end}", intent.start),
+            None => format!("bytes={}-", intent.start),
+        };
+        let resp = self
+            .send_with_retry(Method::GET, Some(&range_header))
+            .await
+            .map_err(|_| StatusCode::BAD_GATEWAY)?;
+
+        match resp.status() {
+            StatusCode::OK => {
+                lock_unpoisoned(&self.inner).mode = RelayMode::PassThrough;
+                drop(init_guard);
+                forward_upstream_response(resp, false)
+            }
+            StatusCode::RANGE_NOT_SATISFIABLE => {
+                if let Some(total_size) = parse_content_range_unsatisfiable(resp.headers()) {
+                    let meta = UpstreamMeta {
+                        total_size,
+                        content_type: None,
+                    };
+                    lock_unpoisoned(&self.inner).mode = RelayMode::Cached(meta.clone());
+                    drop(init_guard);
+                    if total_size == 0 && !intent.is_range {
+                        return build_empty_ok(&meta);
+                    }
+                    return build_range_not_satisfiable(total_size);
+                }
+                if intent.start > 0 {
+                    return self
+                        .discover_via_block(init_guard, 0, request_headers)
+                        .await;
+                }
+                lock_unpoisoned(&self.inner).mode = RelayMode::PassThrough;
+                drop(init_guard);
+                forward_upstream_response(resp, false)
+            }
+            StatusCode::PARTIAL_CONTENT => {
+                if has_non_identity_encoding(resp.headers()) {
+                    lock_unpoisoned(&self.inner).mode = RelayMode::PassThrough;
+                    drop(init_guard);
+                    return self.passthrough(Method::GET, request_headers).await;
+                }
+                let Some((s, e, total_size)) = parse_content_range_partial(resp.headers()) else {
+                    lock_unpoisoned(&self.inner).mode = RelayMode::PassThrough;
+                    drop(init_guard);
+                    return self.passthrough(Method::GET, request_headers).await;
+                };
+                if total_size == 0 {
+                    lock_unpoisoned(&self.inner).mode = RelayMode::PassThrough;
+                    drop(init_guard);
+                    return self.passthrough(Method::GET, request_headers).await;
+                }
+                let target_end = intent
+                    .explicit_end
+                    .map_or(total_size - 1, |end| end.min(total_size - 1));
+                if s != intent.start
+                    || e > target_end
+                    || resp.content_length().is_some_and(|cl| cl != e - s + 1)
+                {
+                    lock_unpoisoned(&self.inner).mode = RelayMode::PassThrough;
+                    drop(init_guard);
+                    return self.passthrough(Method::GET, request_headers).await;
+                }
+                let meta = UpstreamMeta {
+                    total_size,
+                    content_type: resp.headers().get(CONTENT_TYPE).cloned(),
+                };
+                lock_unpoisoned(&self.inner).mode = RelayMode::Cached(meta.clone());
+                drop(init_guard);
+
+                let opened = OpenedStream {
+                    stream: Box::pin(resp.bytes_stream()),
+                    segment_end: e,
+                };
+                self.build_hybrid_response(
+                    &meta,
+                    intent.is_range,
+                    intent.start,
+                    target_end,
+                    VecDeque::new(),
+                    intent.start,
+                    Some(opened),
+                )
+            }
+            _ => Err(StatusCode::BAD_GATEWAY),
+        }
+    }
+
+    async fn discover_via_block(
+        self: &Arc<Self>,
+        init_guard: tokio::sync::MutexGuard<'_, ()>,
+        initial_block: u64,
+        request_headers: &HeaderMap,
+    ) -> Result<Response, StatusCode> {
         let outcome = self.probe_block_for_discovery(initial_block).await?;
         match outcome {
             DiscoveryOutcome::Cached { meta, block } => {
@@ -239,14 +512,14 @@ impl BlockCache {
                     }
                 }
                 drop(init_guard);
-                self.serve_cached(meta, method, &request_headers).await
+                self.serve_cached(meta, Method::GET, request_headers).await
             }
             DiscoveryOutcome::PassThrough(response) => {
                 lock_unpoisoned(&self.inner).mode = RelayMode::PassThrough;
                 drop(init_guard);
                 match response {
                     Some(resp) => forward_upstream_response(resp, false),
-                    None => self.passthrough(method, &request_headers).await,
+                    None => self.passthrough(Method::GET, request_headers).await,
                 }
             }
         }
@@ -258,9 +531,7 @@ impl BlockCache {
         request_headers: &HeaderMap,
     ) -> Result<Response, StatusCode> {
         let resp = self
-            .upstream
-            .request(&self.client, Method::HEAD)
-            .send()
+            .send_with_retry(Method::HEAD, None)
             .await
             .map_err(|_| StatusCode::BAD_GATEWAY)?;
         if !matches!(
@@ -297,11 +568,9 @@ impl BlockCache {
         for attempt in 0..2 {
             let b_start = block_idx.saturating_mul(self.config.block_size);
             let b_end = b_start.saturating_add(self.config.block_size - 1);
+            let range_hdr = format!("bytes={b_start}-{b_end}");
             let resp = self
-                .upstream
-                .request(&self.client, Method::GET)
-                .header(RANGE, format!("bytes={b_start}-{b_end}"))
-                .send()
+                .send_with_retry(Method::GET, Some(&range_hdr))
                 .await
                 .map_err(|_| StatusCode::BAD_GATEWAY)?;
 
@@ -376,19 +645,19 @@ impl BlockCache {
         method: Method,
         request_headers: &HeaderMap,
     ) -> Result<Response, StatusCode> {
-        let (is_range, range) = match request_headers.get(RANGE) {
+        let (is_range, start, end, is_open_ended) = match request_headers.get(RANGE) {
             None => {
                 if meta.total_size == 0 {
                     return build_empty_ok(&meta);
                 }
-                (false, (0u64, meta.total_size - 1))
+                (false, 0u64, meta.total_size - 1, true)
             }
             Some(raw) => {
                 let Ok(spec) = raw.to_str() else {
                     return build_range_not_satisfiable(meta.total_size);
                 };
                 match parse_request_range(spec, meta.total_size) {
-                    ParsedRange::Single(start, end) => (true, (start, end)),
+                    ParsedRange::Single(start, end, open_ended) => (true, start, end, open_ended),
                     ParsedRange::MultiRange => {
                         return self.passthrough(method, request_headers).await;
                     }
@@ -399,31 +668,22 @@ impl BlockCache {
             }
         };
 
-        let (start, end) = range;
         let content_length = end - start + 1;
         if method == Method::HEAD {
-            let mut builder = Response::builder()
-                .status(if is_range {
-                    StatusCode::PARTIAL_CONTENT
-                } else {
-                    StatusCode::OK
-                })
-                .header(ACCEPT_RANGES, "bytes")
-                .header(CONTENT_LENGTH, content_length);
-            if is_range {
-                builder = builder.header(
-                    CONTENT_RANGE,
-                    format!("bytes {start}-{end}/{}", meta.total_size),
-                );
-            }
-            if let Some(ct) = &meta.content_type {
-                builder = builder.header(CONTENT_TYPE, ct);
-            }
-            return builder
-                .body(Body::empty())
-                .map_err(|_| StatusCode::BAD_GATEWAY);
+            return build_headers_only(&meta, is_range, start, end, content_length);
         }
 
+        // Large or open-ended sequential reads serve any contiguous cached
+        // prefix directly from memory and then stream the remainder via ONE
+        // continuous upstream connection (passively teeing head blocks).
+        if is_open_ended || content_length > self.config.max_block_cached_range_bytes {
+            return self
+                .serve_hybrid_stream(meta, is_range, start, end, request_headers)
+                .await;
+        }
+
+        // Bounded small reads (<= 2 MiB) use the aligned 512 KiB block cache
+        // with singleflight coalescing and 1-block sequential read-ahead.
         let block_size = self.config.block_size;
         let first_block = start / block_size;
         let last_block = end / block_size;
@@ -439,24 +699,7 @@ impl BlockCache {
         let first_chunk = slice_block(&first_data, first_block, block_size, start, end)
             .ok_or(StatusCode::BAD_GATEWAY)?;
 
-        let mut builder = Response::builder()
-            .status(if is_range {
-                StatusCode::PARTIAL_CONTENT
-            } else {
-                StatusCode::OK
-            })
-            .header(ACCEPT_RANGES, "bytes")
-            .header(CONTENT_LENGTH, content_length);
-        if is_range {
-            builder = builder.header(
-                CONTENT_RANGE,
-                format!("bytes {start}-{end}/{}", meta.total_size),
-            );
-        }
-        if let Some(ct) = &meta.content_type {
-            builder = builder.header(CONTENT_TYPE, ct);
-        }
-
+        let builder = start_response_builder(&meta, is_range, start, end, content_length);
         if first_block == last_block {
             return builder
                 .body(Body::from(first_chunk))
@@ -489,6 +732,249 @@ impl BlockCache {
         builder
             .body(Body::from_stream(body_stream))
             .map_err(|_| StatusCode::BAD_GATEWAY)
+    }
+
+    async fn serve_hybrid_stream(
+        self: &Arc<Self>,
+        meta: UpstreamMeta,
+        is_range: bool,
+        start: u64,
+        end: u64,
+        request_headers: &HeaderMap,
+    ) -> Result<Response, StatusCode> {
+        let block_size = self.config.block_size;
+        let first_block = start / block_size;
+        let last_block = end / block_size;
+
+        let mut cached_blocks: Vec<(u64, Bytes)> = Vec::new();
+        let mut next_block = first_block;
+        {
+            let mut guard = lock_unpoisoned(&self.inner);
+            let state = &mut *guard;
+            while next_block <= last_block {
+                if let Some(entry) = state.blocks.get_mut(&next_block) {
+                    state.access_seq = state.access_seq.saturating_add(1);
+                    entry.last_access = state.access_seq;
+                    cached_blocks.push((next_block, entry.data.clone()));
+                    next_block += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+
+        let mut prefix_chunks = VecDeque::with_capacity(cached_blocks.len());
+        for (block_idx, data) in cached_blocks {
+            let chunk = slice_block(&data, block_idx, block_size, start, end)
+                .ok_or(StatusCode::BAD_GATEWAY)?;
+            prefix_chunks.push_back(chunk);
+        }
+
+        // Entire requested range is already in memory -> zero upstream requests!
+        if next_block > last_block {
+            let content_length = end - start + 1;
+            let builder = start_response_builder(&meta, is_range, start, end, content_length);
+            if prefix_chunks.len() == 1
+                && let Some(only) = prefix_chunks.pop_front()
+            {
+                return builder
+                    .body(Body::from(only))
+                    .map_err(|_| StatusCode::BAD_GATEWAY);
+            }
+            let body_stream = stream::iter(prefix_chunks.into_iter().map(Ok::<_, std::io::Error>));
+            return builder
+                .body(Body::from_stream(body_stream))
+                .map_err(|_| StatusCode::BAD_GATEWAY);
+        }
+
+        let stream_start = if prefix_chunks.is_empty() {
+            start
+        } else {
+            next_block.saturating_mul(block_size)
+        };
+        if stream_start > end {
+            return Err(StatusCode::BAD_GATEWAY);
+        }
+
+        // When no cached prefix exists, open the upstream stream eagerly before
+        // committing response headers so transient retries, 200-passthrough
+        // downgrade, and 502 status errors are surfaced cleanly.
+        // When a cached prefix exists, defer opening upstream until the client
+        // actually consumes past the cached prefix so header-only readers
+        // (e.g. seek restarts reading MKV headers/fonts) open zero upstream
+        // connections.
+        let initial_stream = if prefix_chunks.is_empty() {
+            match self
+                .open_upstream_range_stream(stream_start, end, meta.total_size)
+                .await
+            {
+                Ok(opened) => Some(opened),
+                Err(StreamOpenError::RangeUnsupported(resp)) => {
+                    self.downgrade_to_passthrough();
+                    if !is_range && start == 0 {
+                        return forward_upstream_response(resp, false);
+                    }
+                    return self.passthrough(Method::GET, request_headers).await;
+                }
+                Err(StreamOpenError::BadGateway) => return Err(StatusCode::BAD_GATEWAY),
+            }
+        } else {
+            None
+        };
+
+        self.build_hybrid_response(
+            &meta,
+            is_range,
+            start,
+            end,
+            prefix_chunks,
+            stream_start,
+            initial_stream,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_hybrid_response(
+        self: &Arc<Self>,
+        meta: &UpstreamMeta,
+        is_range: bool,
+        start: u64,
+        end: u64,
+        prefix_chunks: VecDeque<Bytes>,
+        stream_start: u64,
+        initial_stream: Option<OpenedStream>,
+    ) -> Result<Response, StatusCode> {
+        let content_length = end - start + 1;
+        let builder = start_response_builder(meta, is_range, start, end, content_length);
+        let initial_state = HybridStreamState {
+            cache: Arc::clone(self),
+            total_size: meta.total_size,
+            prefix_chunks,
+            cursor: stream_start,
+            target_end: end,
+            active: initial_stream,
+            continuations: 0,
+            tee: HeadCacheTee::new(Arc::clone(self), meta.total_size),
+        };
+        let body_stream = stream::try_unfold(initial_state, |mut st| async move {
+            if let Some(chunk) = st.prefix_chunks.pop_front() {
+                return Ok::<_, std::io::Error>(Some((chunk, st)));
+            }
+            loop {
+                if st.cursor > st.target_end {
+                    return Ok(None);
+                }
+                if st.active.is_none() {
+                    if *st.cache.shutdown_rx.borrow() {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::ConnectionAborted,
+                            "relay shutting down",
+                        ));
+                    }
+                    if st.continuations >= MAX_STREAM_CONTINUATIONS {
+                        return Err(std::io::Error::other(
+                            "upstream range continuation limit exceeded",
+                        ));
+                    }
+                    st.continuations += 1;
+                    let opened = match st
+                        .cache
+                        .open_upstream_range_stream(st.cursor, st.target_end, st.total_size)
+                        .await
+                    {
+                        Ok(opened) => opened,
+                        Err(StreamOpenError::RangeUnsupported(_)) => {
+                            st.cache.downgrade_to_passthrough();
+                            return Err(std::io::Error::other(
+                                "upstream stopped supporting byte ranges",
+                            ));
+                        }
+                        Err(StreamOpenError::BadGateway) => {
+                            return Err(std::io::Error::other("upstream stream open failed"));
+                        }
+                    };
+                    st.active = Some(opened);
+                }
+                let next_item = match st.active.as_mut() {
+                    Some(active) => active.stream.next().await,
+                    None => continue,
+                };
+                match next_item {
+                    Some(Ok(chunk)) => {
+                        if chunk.is_empty() {
+                            continue;
+                        }
+                        let seg_end = match st.active.as_ref() {
+                            Some(active) => active.segment_end,
+                            None => continue,
+                        };
+                        let seg_remaining = seg_end.saturating_sub(st.cursor).saturating_add(1);
+                        if chunk.len() as u64 > seg_remaining {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                "upstream response exceeded content-range",
+                            ));
+                        }
+                        st.tee.observe(st.cursor, &chunk);
+                        st.cursor = st.cursor.saturating_add(chunk.len() as u64);
+                        return Ok(Some((chunk, st)));
+                    }
+                    Some(Err(_)) => {
+                        return Err(std::io::Error::other("upstream stream read error"));
+                    }
+                    None => {
+                        let seg_end = st
+                            .active
+                            .take()
+                            .map_or(st.cursor.saturating_sub(1), |a| a.segment_end);
+                        if st.cursor <= seg_end {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::UnexpectedEof,
+                                "upstream stream truncated",
+                            ));
+                        }
+                    }
+                }
+            }
+        });
+        builder
+            .body(Body::from_stream(body_stream))
+            .map_err(|_| StatusCode::BAD_GATEWAY)
+    }
+
+    async fn open_upstream_range_stream(
+        &self,
+        start: u64,
+        end: u64,
+        total_size: u64,
+    ) -> Result<OpenedStream, StreamOpenError> {
+        let range_hdr = format!("bytes={start}-{end}");
+        let resp = self
+            .send_with_retry(Method::GET, Some(&range_hdr))
+            .await
+            .map_err(|_| StreamOpenError::BadGateway)?;
+
+        match resp.status() {
+            StatusCode::OK => return Err(StreamOpenError::RangeUnsupported(resp)),
+            StatusCode::PARTIAL_CONTENT => {}
+            _ => return Err(StreamOpenError::BadGateway),
+        }
+        if has_non_identity_encoding(resp.headers()) {
+            return Err(StreamOpenError::BadGateway);
+        }
+        let (s, e, total) =
+            parse_content_range_partial(resp.headers()).ok_or(StreamOpenError::BadGateway)?;
+        if s != start
+            || e > end
+            || total != total_size
+            || resp.content_length().is_some_and(|cl| cl != e - s + 1)
+        {
+            return Err(StreamOpenError::BadGateway);
+        }
+        Ok(OpenedStream {
+            stream: Box::pin(resp.bytes_stream()),
+            segment_end: e,
+        })
     }
 
     async fn get_block(
@@ -635,39 +1121,88 @@ impl BlockCache {
         let b_end = b_start
             .saturating_add(self.config.block_size - 1)
             .min(total_size - 1);
-        let resp = self
-            .upstream
-            .request(&self.client, Method::GET)
-            .header(RANGE, format!("bytes={b_start}-{b_end}"))
-            .send()
-            .await
-            .map_err(|_| FetchError::BadGateway)?;
+        let range_hdr = format!("bytes={b_start}-{b_end}");
+        let mut shutdown_rx = self.shutdown_rx.clone();
 
-        match resp.status() {
-            StatusCode::OK => return Err(FetchError::RangeUnsupported),
-            StatusCode::PARTIAL_CONTENT => {}
-            _ => return Err(FetchError::BadGateway),
+        for attempt in 0..=MAX_TRANSIENT_RETRIES {
+            if *shutdown_rx.borrow() {
+                return Err(FetchError::BadGateway);
+            }
+            let next_backoff = RETRY_BACKOFF_MS
+                .get(attempt)
+                .copied()
+                .map(Duration::from_millis);
+            let req = self
+                .upstream
+                .request(&self.client, Method::GET)
+                .header(RANGE, &range_hdr);
+            let outcome = tokio::select! {
+                biased;
+                _ = wait_shutdown(&mut shutdown_rx) => return Err(FetchError::BadGateway),
+                res = req.send() => res,
+            };
+            let retry_delay = match outcome {
+                Ok(resp) => match resp.status() {
+                    StatusCode::OK => return Err(FetchError::RangeUnsupported),
+                    StatusCode::PARTIAL_CONTENT => {
+                        if has_non_identity_encoding(resp.headers()) {
+                            return Err(FetchError::BadGateway);
+                        }
+                        let Some((s, e, total)) = parse_content_range_partial(resp.headers())
+                        else {
+                            return Err(FetchError::BadGateway);
+                        };
+                        if s != b_start || e > b_end || total != total_size {
+                            return Err(FetchError::BadGateway);
+                        }
+                        let first_len =
+                            usize::try_from(e - s + 1).map_err(|_| FetchError::BadGateway)?;
+                        match read_exact_bounded(resp, first_len).await {
+                            Ok(first) => {
+                                if e == b_end {
+                                    return Ok(first);
+                                }
+                                let expected_total = usize::try_from(b_end - b_start + 1)
+                                    .map_err(|_| FetchError::BadGateway)?;
+                                let mut buf = Vec::with_capacity(expected_total);
+                                buf.extend_from_slice(&first);
+                                self.fetch_remaining_subchunks(&mut buf, e + 1, b_end, total_size)
+                                    .await?;
+                                return Ok(Bytes::from(buf));
+                            }
+                            Err(_) => match next_backoff {
+                                Some(delay) => delay,
+                                None => return Err(FetchError::BadGateway),
+                            },
+                        }
+                    }
+                    status if is_transient_status(status) => match next_backoff {
+                        Some(default_delay) => {
+                            parse_retry_after_delay(resp.headers(), default_delay)
+                        }
+                        None => return Err(FetchError::BadGateway),
+                    },
+                    _ => return Err(FetchError::BadGateway),
+                },
+                Err(_) => match next_backoff {
+                    Some(default_delay) => default_delay,
+                    None => return Err(FetchError::BadGateway),
+                },
+            };
+
+            tracing::warn!(
+                attempt = attempt + 1,
+                max_attempts = MAX_TRANSIENT_RETRIES + 1,
+                delay_ms = retry_delay.as_millis() as u64,
+                "retrying transient upstream block fetch"
+            );
+            tokio::select! {
+                biased;
+                _ = wait_shutdown(&mut shutdown_rx) => return Err(FetchError::BadGateway),
+                _ = tokio::time::sleep(retry_delay) => {}
+            }
         }
-        if has_non_identity_encoding(resp.headers()) {
-            return Err(FetchError::BadGateway);
-        }
-        let (s, e, total) =
-            parse_content_range_partial(resp.headers()).ok_or(FetchError::BadGateway)?;
-        if s != b_start || e > b_end || total != total_size {
-            return Err(FetchError::BadGateway);
-        }
-        let first_len = usize::try_from(e - s + 1).map_err(|_| FetchError::BadGateway)?;
-        let first = read_exact_bounded(resp, first_len).await?;
-        if e == b_end {
-            return Ok(first);
-        }
-        let expected_total =
-            usize::try_from(b_end - b_start + 1).map_err(|_| FetchError::BadGateway)?;
-        let mut buf = Vec::with_capacity(expected_total);
-        buf.extend_from_slice(&first);
-        self.fetch_remaining_subchunks(&mut buf, e + 1, b_end, total_size)
-            .await?;
-        Ok(Bytes::from(buf))
+        Err(FetchError::BadGateway)
     }
 
     async fn fetch_remaining_subchunks(
@@ -681,11 +1216,9 @@ impl BlockCache {
             if cursor > b_end {
                 return Ok(());
             }
+            let range_hdr = format!("bytes={cursor}-{b_end}");
             let resp = self
-                .upstream
-                .request(&self.client, Method::GET)
-                .header(RANGE, format!("bytes={cursor}-{b_end}"))
-                .send()
+                .send_with_retry(Method::GET, Some(&range_hdr))
                 .await
                 .map_err(|_| FetchError::BadGateway)?;
             if resp.status() != StatusCode::PARTIAL_CONTENT
@@ -710,6 +1243,55 @@ impl BlockCache {
         }
     }
 
+    async fn send_with_retry(
+        &self,
+        method: Method,
+        range: Option<&str>,
+    ) -> Result<reqwest::Response, ()> {
+        let mut shutdown_rx = self.shutdown_rx.clone();
+        for attempt in 0..=MAX_TRANSIENT_RETRIES {
+            if *shutdown_rx.borrow() {
+                return Err(());
+            }
+            let next_backoff = RETRY_BACKOFF_MS
+                .get(attempt)
+                .copied()
+                .map(Duration::from_millis);
+            let mut req = self.upstream.request(&self.client, method.clone());
+            if let Some(r) = range {
+                req = req.header(RANGE, r);
+            }
+            let outcome = tokio::select! {
+                biased;
+                _ = wait_shutdown(&mut shutdown_rx) => return Err(()),
+                res = req.send() => res,
+            };
+            let retry_delay = match outcome {
+                Ok(resp) if !is_transient_status(resp.status()) => return Ok(resp),
+                Ok(resp) => match next_backoff {
+                    Some(default_delay) => parse_retry_after_delay(resp.headers(), default_delay),
+                    None => return Ok(resp),
+                },
+                Err(_) => match next_backoff {
+                    Some(default_delay) => default_delay,
+                    None => return Err(()),
+                },
+            };
+            tracing::warn!(
+                attempt = attempt + 1,
+                max_attempts = MAX_TRANSIENT_RETRIES + 1,
+                delay_ms = retry_delay.as_millis() as u64,
+                "retrying transient upstream relay request"
+            );
+            tokio::select! {
+                biased;
+                _ = wait_shutdown(&mut shutdown_rx) => return Err(()),
+                _ = tokio::time::sleep(retry_delay) => {}
+            }
+        }
+        Err(())
+    }
+
     fn downgrade_to_passthrough(&self) {
         let mut state = lock_unpoisoned(&self.inner);
         state.mode = RelayMode::PassThrough;
@@ -722,11 +1304,11 @@ impl BlockCache {
         method: Method,
         request_headers: &HeaderMap,
     ) -> Result<Response, StatusCode> {
-        let mut upstream = self.upstream.request(&self.client, method.clone());
-        if let Some(range) = request_headers.get(RANGE) {
-            upstream = upstream.header(RANGE, range);
-        }
-        let response = upstream.send().await.map_err(|_| StatusCode::BAD_GATEWAY)?;
+        let range = request_headers.get(RANGE).and_then(|v| v.to_str().ok());
+        let response = self
+            .send_with_retry(method.clone(), range)
+            .await
+            .map_err(|_| StatusCode::BAD_GATEWAY)?;
         if !matches!(
             response.status(),
             StatusCode::OK | StatusCode::PARTIAL_CONTENT | StatusCode::RANGE_NOT_SATISFIABLE
@@ -762,9 +1344,79 @@ enum DiscoveryOutcome {
 }
 
 enum ParsedRange {
-    Single(u64, u64),
+    /// `(start, end, is_open_ended)`.
+    Single(u64, u64, bool),
     MultiRange,
     Unsatisfiable,
+}
+
+fn is_transient_status(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::TOO_MANY_REQUESTS
+            | StatusCode::BAD_GATEWAY
+            | StatusCode::SERVICE_UNAVAILABLE
+            | StatusCode::GATEWAY_TIMEOUT
+    )
+}
+
+fn parse_retry_after_delay(headers: &HeaderMap, default_delay: Duration) -> Duration {
+    headers
+        .get(RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .map(|secs| Duration::from_secs(secs).clamp(MIN_RETRY_AFTER, MAX_RETRY_AFTER))
+        .unwrap_or(default_delay)
+}
+
+fn parse_streaming_discovery_intent(
+    headers: &HeaderMap,
+    max_block_cached_range_bytes: u64,
+) -> Option<StreamingIntent> {
+    let Some(raw) = headers.get(RANGE) else {
+        return Some(StreamingIntent {
+            is_range: false,
+            start: 0,
+            explicit_end: None,
+        });
+    };
+    let trimmed = raw.to_str().ok()?.trim();
+    let (unit, spec) = trimmed.split_once('=')?;
+    if !unit.trim().eq_ignore_ascii_case("bytes") {
+        return None;
+    }
+    let spec = spec.trim();
+    if spec.contains(',') {
+        return None;
+    }
+    let (start_str, end_str) = spec.split_once('-')?;
+    let start_str = start_str.trim();
+    let end_str = end_str.trim();
+    if start_str.is_empty() {
+        return None;
+    }
+    let start = start_str.parse::<u64>().ok()?;
+    if end_str.is_empty() {
+        return Some(StreamingIntent {
+            is_range: true,
+            start,
+            explicit_end: None,
+        });
+    }
+    let end = end_str.parse::<u64>().ok()?;
+    if end < start {
+        return None;
+    }
+    let len = end.saturating_sub(start).saturating_add(1);
+    if len > max_block_cached_range_bytes {
+        Some(StreamingIntent {
+            is_range: true,
+            start,
+            explicit_end: Some(end),
+        })
+    } else {
+        None
+    }
 }
 
 fn lock_unpoisoned<T>(mutex: &StdMutex<T>) -> MutexGuard<'_, T> {
@@ -926,7 +1578,7 @@ fn parse_request_range(raw: &str, total_size: u64) -> ParsedRange {
             return ParsedRange::Unsatisfiable;
         }
         let start = total_size.saturating_sub(suffix);
-        return ParsedRange::Single(start, total_size - 1);
+        return ParsedRange::Single(start, total_size - 1, false);
     }
     let Ok(start) = start_str.parse::<u64>() else {
         return ParsedRange::Unsatisfiable;
@@ -935,7 +1587,7 @@ fn parse_request_range(raw: &str, total_size: u64) -> ParsedRange {
         return ParsedRange::Unsatisfiable;
     }
     if end_str.is_empty() {
-        return ParsedRange::Single(start, total_size - 1);
+        return ParsedRange::Single(start, total_size - 1, true);
     }
     let Ok(end) = end_str.parse::<u64>() else {
         return ParsedRange::Unsatisfiable;
@@ -943,7 +1595,7 @@ fn parse_request_range(raw: &str, total_size: u64) -> ParsedRange {
     if start > end {
         return ParsedRange::Unsatisfiable;
     }
-    ParsedRange::Single(start, end.min(total_size - 1))
+    ParsedRange::Single(start, end.min(total_size - 1), false)
 }
 
 fn parse_content_range_partial(headers: &HeaderMap) -> Option<(u64, u64, u64)> {
@@ -1039,6 +1691,45 @@ async fn read_exact_bounded(
     } else {
         Err(FetchError::BadGateway)
     }
+}
+
+fn start_response_builder(
+    meta: &UpstreamMeta,
+    is_range: bool,
+    start: u64,
+    end: u64,
+    content_length: u64,
+) -> suyori_plugin_sdk::axum::http::response::Builder {
+    let mut builder = Response::builder()
+        .status(if is_range {
+            StatusCode::PARTIAL_CONTENT
+        } else {
+            StatusCode::OK
+        })
+        .header(ACCEPT_RANGES, "bytes")
+        .header(CONTENT_LENGTH, content_length);
+    if is_range {
+        builder = builder.header(
+            CONTENT_RANGE,
+            format!("bytes {start}-{end}/{}", meta.total_size),
+        );
+    }
+    if let Some(ct) = &meta.content_type {
+        builder = builder.header(CONTENT_TYPE, ct);
+    }
+    builder
+}
+
+fn build_headers_only(
+    meta: &UpstreamMeta,
+    is_range: bool,
+    start: u64,
+    end: u64,
+    content_length: u64,
+) -> Result<Response, StatusCode> {
+    start_response_builder(meta, is_range, start, end, content_length)
+        .body(Body::empty())
+        .map_err(|_| StatusCode::BAD_GATEWAY)
 }
 
 fn build_empty_ok(meta: &UpstreamMeta) -> Result<Response, StatusCode> {
