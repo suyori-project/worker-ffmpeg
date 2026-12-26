@@ -1,21 +1,18 @@
 //! Supervise FFmpeg and bound progressive session output across all formats.
 pub(crate) mod stderr;
+mod subtitles;
 
 use std::{
     future::Future,
-    path::{Path, PathBuf},
+    path::Path,
     sync::{Arc, Weak},
     time::Duration,
 };
 
-use suyori_contracts::connectrpc::{ConnectError, ErrorCode};
+use suyori_contracts::connectrpc::ConnectError;
 use tokio::{
     process::Child,
-    sync::{
-        OwnedSemaphorePermit,
-        oneshot::{self, error::TryRecvError},
-        watch,
-    },
+    sync::{OwnedSemaphorePermit, oneshot, watch},
     task::JoinHandle,
     time::{sleep, timeout},
 };
@@ -25,6 +22,7 @@ use crate::{
     source::Relay,
 };
 pub(crate) use stderr::StderrRing;
+pub(crate) use subtitles::SubtitleBackfill;
 
 /// Owned handle to a supervised background FFmpeg monitor task.
 /// Stopping or dropping guarantees the underlying child process is signalled and reaped.
@@ -185,72 +183,6 @@ impl Running {
             }
         }
     }
-
-    /// Supervise a decoupled `-vn -an` subtitle extraction process so sidecar
-    /// assets validate, rename atomically, and become ready at network speed.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn monitor_subtitles(
-        mut self,
-        owner: Weak<Inner>,
-        id: String,
-        path: PathBuf,
-        max_output_bytes: u64,
-        state: watch::Sender<OutputState>,
-        pending_subtitles: PendingSubtitles,
-        mut stop_rx: oneshot::Receiver<()>,
-    ) {
-        loop {
-            if !matches!(stop_rx.try_recv(), Err(TryRecvError::Empty)) || owner.upgrade().is_none()
-            {
-                self.terminate().await;
-                pending_subtitles.cleanup_staged(&path).await;
-                let _ = state.send(OutputState::Failed);
-                return;
-            }
-            match self.finished(&path, max_output_bytes).await {
-                Ok(false) => {}
-                Ok(true) => {
-                    if let Err(err) = pending_subtitles.validate_and_publish(&path).await {
-                        let _ = state.send(OutputState::Failed);
-                        tracing::warn!(
-                            code = ?err.code,
-                            reason = err.message.as_deref().unwrap_or(""),
-                            "decoupled subtitle extraction produced invalid sidecars"
-                        );
-                    } else {
-                        let _ = state.send(OutputState::Complete);
-                    }
-                    return;
-                }
-                Err(err) => {
-                    self.terminate().await;
-                    pending_subtitles.cleanup_staged(&path).await;
-                    let _ = state.send(OutputState::Failed);
-                    tracing::warn!(
-                        code = ?err.code,
-                        reason = err.message.as_deref().unwrap_or(""),
-                        max_output_bytes,
-                        "decoupled subtitle extraction failed"
-                    );
-                    if err.code == ErrorCode::ResourceExhausted
-                        && let Some(inner) = owner.upgrade()
-                    {
-                        inner.sessions.lock().await.remove(&id);
-                    }
-                    return;
-                }
-            }
-            tokio::select! {
-                _ = &mut stop_rx => {
-                    self.terminate().await;
-                    pending_subtitles.cleanup_staged(&path).await;
-                    let _ = state.send(OutputState::Failed);
-                    return;
-                }
-                _ = sleep(Duration::from_millis(50)) => {}
-            }
-        }
-    }
 }
 
 pub(crate) async fn enforce_budget(path: &Path, limit: u64) -> Result<u64, ConnectError> {
@@ -276,6 +208,7 @@ pub(crate) async fn enforce_budget(path: &Path, limit: u64) -> Result<u64, Conne
 #[cfg(test)]
 mod tests {
     use super::*;
+    use suyori_contracts::connectrpc::ErrorCode;
     use tokio::process::Command;
 
     #[tokio::test]

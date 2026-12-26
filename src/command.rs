@@ -1,5 +1,6 @@
 //! Deterministic FFmpeg invocations. No upstream URL or header enters argv.
 mod hls;
+mod subtitles;
 
 use std::path::Path;
 use std::process::Stdio;
@@ -15,6 +16,9 @@ use crate::{
 };
 
 pub(crate) use hls::{HlsRunnerInvocation, hls_runner_args};
+#[cfg(test)]
+pub(crate) use subtitles::{subtitle_args, subtitle_resume_args};
+pub(crate) use subtitles::{subtitle_backfill_args, subtitle_pass1_args};
 
 /// The loopback relay is the only URL accepted by the subprocess. Do not let
 /// an upstream playlist or a nested resource select another protocol.
@@ -108,28 +112,6 @@ pub(crate) fn should_decouple_subtitles(
 /// Build shell-free arguments for a validated transform.
 pub fn build_ffmpeg_args(spec: &FfmpegInvocation<'_>) -> Vec<String> {
     session_args(spec, &crate::assets::Extraction::default(), None)
-}
-
-/// Build shell-free arguments for lightweight full-episode subtitle-only sidecar
-/// extraction anchored at `t=0.0`, writing into staged `.part` files.
-pub(crate) fn subtitle_args(
-    input_port: u16,
-    output_dir: &Path,
-    assets: &crate::assets::Extraction,
-) -> Vec<String> {
-    let mut args = vec![
-        "-hide_banner".into(),
-        "-loglevel".into(),
-        "error".into(),
-        "-nostdin".into(),
-        "-y".into(),
-        "-vn".into(),
-        "-an".into(),
-        "-dn".into(),
-    ];
-    args.extend(input_args(input_port));
-    assets.map_subtitles_staged(&mut args, output_dir);
-    args
 }
 
 pub(crate) fn session_args(

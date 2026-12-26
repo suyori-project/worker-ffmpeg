@@ -1,5 +1,8 @@
 //! Select sidecar streams and extract them alongside or decoupled from the main
 //! transform. Attachment names are untrusted and never used as paths.
+mod progressive_subtitles;
+mod subtitle_format;
+
 use std::{collections::HashMap, path::Path};
 
 use suyori_contracts::connectrpc::ConnectError;
@@ -12,9 +15,15 @@ use crate::{
     probe::{Probe, Stream},
 };
 
+pub(crate) use progressive_subtitles::{
+    BACKFILL_OVERLAP_SECS, BACKFILL_SUFFIX, MAX_SUBTITLE_BYTES, PendingSubtitles,
+    RESUME_SUBTITLE_LOOKBACK_SECS, RESUME_SUBTITLE_THRESHOLD_SECS, STAGED_SUFFIX, staged_path_for,
+};
+pub(crate) use subtitle_format::extract_progressive_snapshot;
+#[cfg(test)]
+pub(crate) use subtitle_format::merge_subtitle_passes;
+
 const MAX_TRACKS: usize = 16;
-const MAX_SUBTITLE_BYTES: u64 = 4 << 20;
-const STAGED_SUFFIX: &str = ".part";
 
 pub(crate) type Files = HashMap<String, &'static str>;
 
@@ -176,20 +185,33 @@ impl Extraction {
     }
 
     pub fn map_subtitles(&self, args: &mut Vec<String>, dir: &Path) {
-        self.map_subtitles_with_suffix(args, dir, "");
+        self.map_subtitles_with_suffix(args, dir, "", None);
     }
 
     pub fn map_subtitles_staged(&self, args: &mut Vec<String>, dir: &Path) {
-        self.map_subtitles_with_suffix(args, dir, STAGED_SUFFIX);
+        self.map_subtitles_with_suffix(args, dir, STAGED_SUFFIX, None);
     }
 
-    fn map_subtitles_with_suffix(&self, args: &mut Vec<String>, dir: &Path, suffix: &str) {
+    pub fn map_subtitles_backfill(&self, args: &mut Vec<String>, dir: &Path, to_seconds: f64) {
+        self.map_subtitles_with_suffix(args, dir, BACKFILL_SUFFIX, Some(to_seconds));
+    }
+
+    fn map_subtitles_with_suffix(
+        &self,
+        args: &mut Vec<String>,
+        dir: &Path,
+        suffix: &str,
+        to_seconds: Option<f64>,
+    ) {
         for s in &self.subtitles {
             let muxer = if s.track.format == "vtt" {
                 "webvtt"
             } else {
                 "ass"
             };
+            if let Some(to) = to_seconds {
+                args.extend(["-to".into(), format!("{to:.3}")]);
+            }
             args.extend([
                 "-map".into(),
                 format!("0:{}", s.index),
@@ -199,6 +221,8 @@ impl Extraction {
                 muxer.into(),
                 "-fs".into(),
                 (MAX_SUBTITLE_BYTES + 1).to_string(),
+                "-flush_packets".into(),
+                "1".into(),
                 dir.join(format!("{}{suffix}", s.name))
                     .to_string_lossy()
                     .into_owned(),
@@ -280,79 +304,6 @@ impl Extraction {
     }
 }
 
-/// Extracted subtitle sidecars waiting for FFmpeg to flush final cues.
-#[derive(Default)]
-pub(crate) struct PendingSubtitles(Vec<(String, String, &'static str)>);
-
-impl PendingSubtitles {
-    pub fn pending_files(&self) -> Files {
-        self.0
-            .iter()
-            .map(|(name, _, mime)| (name.clone(), *mime))
-            .collect()
-    }
-
-    pub async fn validate_all(self, dir: &Path) -> Result<Files, ConnectError> {
-        let mut files = Files::new();
-        for (name, format, mime) in self.0 {
-            validate_subtitle(&dir.join(&name), &format).await?;
-            files.insert(name, mime);
-        }
-        Ok(files)
-    }
-
-    /// Validate all staged `.part` subtitle sidecars and atomically rename them
-    /// into place so clients never observe partial or truncated files.
-    pub async fn validate_and_publish(self, dir: &Path) -> Result<Files, ConnectError> {
-        for (name, format, _) in &self.0 {
-            if let Err(err) = validate_subtitle(&dir.join(staged_name(name)), format).await {
-                self.cleanup_staged(dir).await;
-                return Err(err);
-            }
-        }
-        let mut files = Files::new();
-        let mut published = Vec::with_capacity(self.0.len());
-        for (name, _, mime) in &self.0 {
-            if fs::rename(dir.join(staged_name(name)), dir.join(name))
-                .await
-                .is_err()
-            {
-                for done in published {
-                    let _ = fs::remove_file(dir.join(done)).await;
-                }
-                self.cleanup_staged(dir).await;
-                return Err(ConnectError::internal("failed to publish subtitle"));
-            }
-            published.push(name.clone());
-            files.insert(name.clone(), *mime);
-        }
-        Ok(files)
-    }
-
-    pub async fn cleanup_staged(&self, dir: &Path) {
-        for (name, _, _) in &self.0 {
-            let _ = fs::remove_file(dir.join(staged_name(name))).await;
-        }
-    }
-}
-
-fn staged_name(name: &str) -> String {
-    format!("{name}{STAGED_SUFFIX}")
-}
-
-async fn validate_subtitle(path: &Path, format: &str) -> Result<(), ConnectError> {
-    let (len, prefix) = inspect(path).await?;
-    if len > MAX_SUBTITLE_BYTES {
-        return Err(ConnectError::resource_exhausted(
-            "subtitle exceeds size limit",
-        ));
-    }
-    if format == "vtt" && !prefix.starts_with(b"WEBVTT") {
-        return Err(ConnectError::data_loss("invalid extracted WebVTT"));
-    }
-    Ok(())
-}
-
 pub(crate) fn is_font(s: &Stream) -> bool {
     s.codec_type == "attachment"
         && (matches!(
@@ -378,7 +329,7 @@ pub(crate) fn is_font(s: &Stream) -> bool {
         ))
 }
 
-async fn inspect(path: &Path) -> Result<(u64, [u8; 6]), ConnectError> {
+pub(super) async fn inspect(path: &Path) -> Result<(u64, [u8; 6]), ConnectError> {
     let error = |_| ConnectError::data_loss("missing or truncated extracted asset");
     let mut file = fs::File::open(path).await.map_err(error)?;
     let mut prefix = [0u8; 6];

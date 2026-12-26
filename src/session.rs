@@ -260,7 +260,7 @@ pub(super) fn expiry_timestamp(lifetime: Duration) -> Timestamp {
     }
 }
 
-pub(super) fn spawn_ffmpeg(
+pub(crate) fn spawn_ffmpeg(
     bin: &str,
     args: &[String],
     label: &str,

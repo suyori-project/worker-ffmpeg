@@ -69,15 +69,76 @@ fn subtitles_are_always_decoupled_and_anchored_at_zero_across_all_modes() {
         sub.windows(2)
             .any(|w| w == ["-i", "http://127.0.0.1:4242/input"])
     );
-    assert!(
-        sub.iter()
-            .any(|a| a == "/tmp/sub-decouple-test/track-2.ass.part")
-    );
-    assert!(
-        sub.iter()
-            .any(|a| a == "/tmp/sub-decouple-test/track-3.vtt.part")
-    );
+    assert!(sub.windows(3).any(|w| {
+        w == [
+            "-flush_packets",
+            "1",
+            "/tmp/sub-decouple-test/track-2.ass.part",
+        ]
+    }));
+    assert!(sub.windows(3).any(|w| {
+        w == [
+            "-flush_packets",
+            "1",
+            "/tmp/sub-decouple-test/track-3.vtt.part",
+        ]
+    }));
     assert!(!sub.iter().any(|a| a.contains("-dump_attachment")));
+}
+
+#[test]
+fn resume_subtitle_args_anchor_pass1_and_backfill_pass2_above_10s() {
+    let assets = sample_extraction();
+    let dir = Path::new("/tmp/sub-resume-test");
+
+    // <= 10.0s stays single-pass from t=0.0.
+    let single = subtitle_pass1_args(4242, dir, &assets, 10.0);
+    assert!(!single.iter().any(|a| a == "-ss"));
+    assert!(!single.iter().any(|a| a == "-copyts"));
+
+    // > 10.0s runs fast resume Pass 1 with -noaccurate_seek -ss (start-10.0) before -i and -copyts.
+    let pass1 = subtitle_pass1_args(4242, dir, &assets, 18.0);
+    assert_eq!(pass1, subtitle_resume_args(4242, dir, &assets, 18.0));
+    let ss_pos = pass1.iter().position(|a| a == "-ss").unwrap();
+    let i_pos = pass1.iter().position(|a| a == "-i").unwrap();
+    assert!(ss_pos < i_pos);
+    assert!(
+        pass1
+            .windows(3)
+            .any(|w| w == ["-noaccurate_seek", "-ss", "8.000"])
+    );
+    assert!(pass1.iter().any(|a| a == "-copyts"));
+    assert!(pass1.windows(3).any(|w| w == ["-vn", "-an", "-dn"]));
+    assert!(pass1.windows(3).any(|w| {
+        w == [
+            "-flush_packets",
+            "1",
+            "/tmp/sub-resume-test/track-2.ass.part",
+        ]
+    }));
+
+    // Pass 2 backfill runs from t=0.0 with per-output -to (start + 5.0) into .backfill.
+    let pass2 = subtitle_backfill_args(4242, dir, &assets, 18.0);
+    assert!(!pass2.iter().any(|a| a == "-ss"));
+    assert!(pass2.windows(3).any(|w| w == ["-vn", "-an", "-dn"]));
+    assert_eq!(
+        pass2.windows(2).filter(|w| *w == ["-to", "23.000"]).count(),
+        2
+    );
+    assert!(pass2.windows(3).any(|w| {
+        w == [
+            "-flush_packets",
+            "1",
+            "/tmp/sub-resume-test/track-2.ass.backfill",
+        ]
+    }));
+    assert!(pass2.windows(3).any(|w| {
+        w == [
+            "-flush_packets",
+            "1",
+            "/tmp/sub-resume-test/track-3.vtt.backfill",
+        ]
+    }));
 }
 
 #[test]
