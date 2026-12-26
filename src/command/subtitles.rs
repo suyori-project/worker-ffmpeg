@@ -31,7 +31,7 @@ pub(crate) fn subtitle_args(
 }
 
 /// Build shell-free arguments for Pass 1 of a resume-anchored subtitle extract
-/// (`max(0.0, start - 10.0) -> EOF`), preserving original timestamps via
+/// (`max(0.0, start - 20.0) -> EOF`), preserving original timestamps via
 /// `-copyts` and flushing packets immediately into staged `.part` files.
 pub(crate) fn subtitle_resume_args(
     input_port: u16,

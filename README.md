@@ -55,7 +55,7 @@ Use `GetTransformCapabilities` to check `supports_probe_media` and `supports_gen
 
 `ProbeMedia` returns the detected container, primary video, audio and subtitle tracks in source order, and counts of attachments and fonts. Track indices refer to the original container. Missing HDR information stays unset. The worker creates no session and returns no source URL or headers.
 
-Inspection requires an origin that honors HTTP byte ranges with fixed-length, unencoded 206 responses. Each call has at most eight seconds and 32 requests. All seeks combined may read up to 8 MiB or 93.75% of the file, whichever is smaller. A shorter startup timeout or source lifetime takes precedence. If the worker cannot reach an MP4 index within these limits, inspection fails.
+Inspection requires an origin that honors HTTP byte ranges with fixed-length, unencoded 206 responses. Each call has at most eight seconds and 128 requests. All seeks combined may read up to 64 MiB or 93.75% of the file, whichever is smaller. A shorter startup timeout or source lifetime takes precedence. If the worker cannot reach an MP4 index within these limits, inspection fails.
 
 `GenerateTrickplay` produces a ready WebVTT index and JPEG sheet without changing direct playback. The default tile size is 160 × 90 pixels at five-second intervals. Set `tile_width` (1–640), `tile_height` (1–360), and `interval_seconds` (1–604800) as needed. Read the effective interval from `trickplay` because the worker may increase it to limit the image size. The video must have a known duration of at most seven days. Rendering must finish within 120 seconds, the startup timeout and the remaining source lifetime.
 

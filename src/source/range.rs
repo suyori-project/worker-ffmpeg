@@ -16,9 +16,9 @@ use tokio::sync::{mpsc, oneshot};
 use super::{Relay, Upstream};
 use crate::{WorkerFfmpegConfig, probe::Probe};
 
-const MAX_BYTES: u64 = 8 << 20;
-const MAX_REQUESTS: u32 = 32;
-const MAX_CHUNK: u64 = 512 << 10;
+const MAX_BYTES: u64 = 64 << 20;
+const MAX_REQUESTS: u32 = 128;
+const MAX_CHUNK: u64 = 1 << 20;
 
 // Socket read-ahead can otherwise drain a short clip before FFprobe exits.
 // A short MKV can carry large fonts before its first packet. Leave at least
@@ -325,5 +325,25 @@ mod tests {
             assert_eq!(budget.reserve(33, 40).unwrap(), 40);
         }
         assert!(budget.reserve(0, 0).is_err());
+    }
+
+    #[test]
+    fn large_font_header_mkv_fits_within_probe_range_budget() {
+        // 500 MiB episode carrying 48 MiB of leading font attachments probes cleanly
+        // in 1 MiB windows without exhausting MAX_BYTES (64 MiB) or MAX_REQUESTS (128).
+        let episode_size = 500 << 20;
+        let header_bytes = 48 << 20;
+        let mut budget = Budget::new(episode_size).unwrap();
+        let mut cursor = 0u64;
+        let mut requests = 1u32;
+        while cursor < header_bytes {
+            let end = budget.reserve(cursor, episode_size - 1).unwrap();
+            let got = end - cursor + 1;
+            assert_eq!(got, MAX_CHUNK);
+            cursor = end + 1;
+            requests += 1;
+        }
+        assert_eq!(cursor, header_bytes);
+        assert!(requests < MAX_REQUESTS);
     }
 }

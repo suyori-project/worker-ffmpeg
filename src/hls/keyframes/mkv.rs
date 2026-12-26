@@ -1,4 +1,6 @@
 //! Bounded Matroska / WebM EBML SeekHead + Cues video keyframe parser.
+use std::collections::{HashSet, VecDeque};
+
 use super::{MAX_TOTAL_BYTES, RangeReader};
 
 const EBML_HEADER_ID: u32 = 0x1A45_DFA3;
@@ -8,6 +10,35 @@ const MKV_INFO_ID: u32 = 0x1549_A966;
 const MKV_TRACKS_ID: u32 = 0x1654_AE6B;
 const MKV_CUES_ID: u32 = 0x1C53_BB6B;
 const MKV_CLUSTER_ID: u32 = 0x1F43_B675;
+
+const MAX_CHAINED_SEEK_HEADS: usize = 4;
+const MAX_TOP_LEVEL_SKIPS: usize = 8;
+
+#[derive(Default)]
+struct MkvLocations {
+    cues_pos: Option<u64>,
+    info_pos: Option<u64>,
+    tracks_pos: Option<u64>,
+    timestamp_scale: Option<u64>,
+    video_track: Option<u64>,
+    pending_seek_heads: VecDeque<u64>,
+    seen_seek_heads: HashSet<u64>,
+    chained_fetches: usize,
+}
+
+impl MkvLocations {
+    fn needs_seek_heads(&self) -> bool {
+        self.cues_pos.is_none()
+            || (self.timestamp_scale.is_none() && self.info_pos.is_none())
+            || (self.video_track.is_none() && self.tracks_pos.is_none())
+    }
+
+    fn record_seek_head(&mut self, rel: u64) {
+        if !self.seen_seek_heads.contains(&rel) {
+            self.pending_seek_heads.push_back(rel);
+        }
+    }
+}
 
 pub(super) async fn parse_matroska(reader: &mut RangeReader, opening: &[u8]) -> Option<Vec<f64>> {
     let (id, next) = read_ebml_id(opening, 0)?;
@@ -24,62 +55,124 @@ pub(super) async fn parse_matroska(reader: &mut RangeReader, opening: &[u8]) -> 
     let (_, seg_data_start) = read_vint_size(opening, seg_after_id)?;
     let seg_origin = seg_data_start as u64;
 
-    let mut cues_pos: Option<u64> = None;
-    let mut info_pos: Option<u64> = None;
-    let mut tracks_pos: Option<u64> = None;
-    let mut timestamp_scale: Option<u64> = None;
-    let mut video_track: Option<u64> = None;
+    let mut loc = MkvLocations::default();
     let mut inline_cues: Option<&[u8]> = None;
+    let mut next_abs_cursor: Option<u64> = None;
 
     let mut cur = seg_data_start;
     while cur < opening.len() {
         let Some((eid, after_id)) = read_ebml_id(opening, cur) else {
+            next_abs_cursor = Some(cur as u64);
             break;
         };
         if eid == MKV_CLUSTER_ID {
             break;
         }
         let Some((size_opt, data_start)) = read_vint_size(opening, after_id) else {
+            next_abs_cursor = Some(cur as u64);
             break;
         };
         let Some(size) = size_opt else {
             break;
         };
-        let Some(end) = usize::try_from(size)
-            .ok()
-            .and_then(|s| data_start.checked_add(s))
-        else {
+        let rel = (cur as u64).saturating_sub(seg_origin);
+        let Some(abs_end) = (data_start as u64).checked_add(size) else {
             break;
         };
-        if end > opening.len() {
+        if abs_end > opening.len() as u64 {
+            match eid {
+                MKV_SEEK_HEAD_ID => loc.record_seek_head(rel),
+                MKV_INFO_ID if loc.info_pos.is_none() => loc.info_pos = Some(rel),
+                MKV_TRACKS_ID if loc.tracks_pos.is_none() => loc.tracks_pos = Some(rel),
+                MKV_CUES_ID if loc.cues_pos.is_none() => loc.cues_pos = Some(rel),
+                _ => {}
+            }
+            next_abs_cursor = Some(abs_end);
             break;
         }
+        let end = abs_end as usize;
         let payload = &opening[data_start..end];
         match eid {
             MKV_SEEK_HEAD_ID => {
-                parse_seek_head(payload, &mut cues_pos, &mut info_pos, &mut tracks_pos)
+                loc.seen_seek_heads.insert(rel);
+                parse_seek_head(payload, &mut loc);
             }
-            MKV_INFO_ID if timestamp_scale.is_none() => {
-                timestamp_scale = parse_mkv_timestamp_scale(payload);
+            MKV_INFO_ID if loc.timestamp_scale.is_none() => {
+                loc.timestamp_scale = parse_mkv_timestamp_scale(payload);
             }
-            MKV_TRACKS_ID if video_track.is_none() => {
-                video_track = parse_mkv_video_track(payload);
+            MKV_TRACKS_ID if loc.video_track.is_none() => {
+                loc.video_track = parse_mkv_video_track(payload);
             }
             MKV_CUES_ID => inline_cues = Some(payload),
             _ => {}
         }
         cur = end;
     }
+    if cur == opening.len() && next_abs_cursor.is_none() {
+        next_abs_cursor = Some(cur as u64);
+    }
 
-    if timestamp_scale.is_none()
-        && let Some(rel) = info_pos
+    follow_chained_seek_heads(reader, seg_origin, &mut loc).await;
+
+    // If an oversized element (such as 13+ MiB embedded font Attachments) pushed
+    // subsequent top-level elements past the opening window, skip over it via
+    // bounded range hops to locate SeekHead/Info/Tracks/Cues before the first Cluster.
+    if inline_cues.is_none()
+        && loc.cues_pos.is_none()
+        && let Some(mut abs_pos) = next_abs_cursor
+    {
+        for _ in 0..MAX_TOP_LEVEL_SKIPS {
+            if loc.cues_pos.is_some() {
+                break;
+            }
+            let Some(head) = reader.read(abs_pos, 16).await else {
+                break;
+            };
+            let Some((eid, after_id)) = read_ebml_id(&head, 0) else {
+                break;
+            };
+            if eid == MKV_CLUSTER_ID {
+                break;
+            }
+            let Some((size_opt, data_offset)) = read_vint_size(&head, after_id) else {
+                break;
+            };
+            let Some(size) = size_opt else {
+                break;
+            };
+            let Some(rel) = abs_pos.checked_sub(seg_origin) else {
+                break;
+            };
+            match eid {
+                MKV_SEEK_HEAD_ID => {
+                    loc.record_seek_head(rel);
+                    follow_chained_seek_heads(reader, seg_origin, &mut loc).await;
+                }
+                MKV_INFO_ID if loc.info_pos.is_none() => loc.info_pos = Some(rel),
+                MKV_TRACKS_ID if loc.tracks_pos.is_none() => loc.tracks_pos = Some(rel),
+                MKV_CUES_ID if loc.cues_pos.is_none() => loc.cues_pos = Some(rel),
+                _ => {}
+            }
+            let Some(next_pos) = abs_pos
+                .checked_add(data_offset as u64)
+                .and_then(|p| p.checked_add(size))
+            else {
+                break;
+            };
+            abs_pos = next_pos;
+        }
+        follow_chained_seek_heads(reader, seg_origin, &mut loc).await;
+    }
+
+    if loc.timestamp_scale.is_none()
+        && let Some(rel) = loc.info_pos
         && let Some(buf) =
             fetch_ebml_payload(reader, seg_origin.checked_add(rel)?, MKV_INFO_ID, 8 << 10).await
     {
-        timestamp_scale = parse_mkv_timestamp_scale(&buf);
+        loc.timestamp_scale = parse_mkv_timestamp_scale(&buf);
     }
-    if video_track.is_none()
-        && let Some(rel) = tracks_pos
+    if loc.video_track.is_none()
+        && let Some(rel) = loc.tracks_pos
         && let Some(buf) = fetch_ebml_payload(
             reader,
             seg_origin.checked_add(rel)?,
@@ -88,20 +181,42 @@ pub(super) async fn parse_matroska(reader: &mut RangeReader, opening: &[u8]) -> 
         )
         .await
     {
-        video_track = parse_mkv_video_track(&buf);
+        loc.video_track = parse_mkv_video_track(&buf);
     }
 
-    let scale = timestamp_scale.unwrap_or(1_000_000);
+    let scale = loc.timestamp_scale.unwrap_or(1_000_000);
     let owned_cues;
     let cues_bytes = if let Some(inline) = inline_cues {
         inline
     } else {
-        let cues_offset = seg_origin.checked_add(cues_pos?)?;
+        let cues_offset = seg_origin.checked_add(loc.cues_pos?)?;
         owned_cues = fetch_ebml_payload(reader, cues_offset, MKV_CUES_ID, MAX_TOTAL_BYTES).await?;
         &owned_cues
     };
-    let times = parse_mkv_cues(cues_bytes, scale, video_track);
+    let times = parse_mkv_cues(cues_bytes, scale, loc.video_track);
     (times.len() >= 2).then_some(times)
+}
+
+async fn follow_chained_seek_heads(
+    reader: &mut RangeReader,
+    seg_origin: u64,
+    loc: &mut MkvLocations,
+) {
+    while loc.needs_seek_heads() && loc.chained_fetches < MAX_CHAINED_SEEK_HEADS {
+        let Some(rel) = loc.pending_seek_heads.pop_front() else {
+            break;
+        };
+        if !loc.seen_seek_heads.insert(rel) {
+            continue;
+        }
+        loc.chained_fetches += 1;
+        let Some(offset) = seg_origin.checked_add(rel) else {
+            continue;
+        };
+        if let Some(buf) = fetch_ebml_payload(reader, offset, MKV_SEEK_HEAD_ID, 64 << 10).await {
+            parse_seek_head(&buf, loc);
+        }
+    }
 }
 
 async fn fetch_ebml_payload(
@@ -125,12 +240,7 @@ async fn fetch_ebml_payload(
     (bytes.len() as u64 == size).then_some(bytes)
 }
 
-fn parse_seek_head(
-    data: &[u8],
-    cues_pos: &mut Option<u64>,
-    info_pos: &mut Option<u64>,
-    tracks_pos: &mut Option<u64>,
-) {
+fn parse_seek_head(data: &[u8], loc: &mut MkvLocations) {
     let mut pos = 0;
     while let Some((eid, payload, next)) = next_ebml_child(data, pos) {
         if eid == 0x4DBB {
@@ -147,9 +257,10 @@ fn parse_seek_head(
             }
             if let (Some(id), Some(rel)) = (seek_id, seek_pos) {
                 match id {
-                    MKV_CUES_ID => *cues_pos = Some(rel),
-                    MKV_INFO_ID => *info_pos = Some(rel),
-                    MKV_TRACKS_ID => *tracks_pos = Some(rel),
+                    MKV_CUES_ID if loc.cues_pos.is_none() => loc.cues_pos = Some(rel),
+                    MKV_INFO_ID if loc.info_pos.is_none() => loc.info_pos = Some(rel),
+                    MKV_TRACKS_ID if loc.tracks_pos.is_none() => loc.tracks_pos = Some(rel),
+                    MKV_SEEK_HEAD_ID => loc.record_seek_head(rel),
                     _ => {}
                 }
             }
@@ -290,43 +401,4 @@ fn read_uint(bytes: &[u8]) -> Option<u64> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parses_mkv_cues_with_track_filter() {
-        fn elem(id: &[u8], payload: &[u8]) -> Vec<u8> {
-            let mut out = id.to_vec();
-            assert!(payload.len() < 127);
-            out.push(0x80 | (payload.len() as u8));
-            out.extend_from_slice(payload);
-            out
-        }
-        let cp1 = elem(
-            &[0xBB],
-            &[
-                elem(&[0xB3], &[0x00]),
-                elem(&[0xB7], &elem(&[0xF7], &[0x01])),
-            ]
-            .concat(),
-        );
-        let cp_audio = elem(
-            &[0xBB],
-            &[
-                elem(&[0xB3], &3000u16.to_be_bytes()),
-                elem(&[0xB7], &elem(&[0xF7], &[0x02])),
-            ]
-            .concat(),
-        );
-        let cp2 = elem(
-            &[0xBB],
-            &[
-                elem(&[0xB3], &6000u16.to_be_bytes()),
-                elem(&[0xB7], &elem(&[0xF7], &[0x01])),
-            ]
-            .concat(),
-        );
-        let cues = [cp1, cp_audio, cp2].concat();
-        assert_eq!(parse_mkv_cues(&cues, 1_000_000, Some(1)), vec![0.0, 6.0]);
-    }
-}
+mod tests;

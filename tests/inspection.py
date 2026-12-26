@@ -87,17 +87,17 @@ def ranges(stack, engine, name, size):
 
 
 def check_ranges(rows, size):
-    assert 2 <= len(rows) <= 32
+    assert 2 <= len(rows) <= 128
     total = 0
     offsets = []
     for row in rows:
         match = re.fullmatch(r"206 bytes=(\d+)-(\d+) (\d+)", row)
         assert match
         start, end, sent = map(int, match.groups())
-        assert 0 <= start <= end < size and 0 < end - start + 1 == sent <= 512 << 10
+        assert 0 <= start <= end < size and 0 < end - start + 1 == sent <= 1 << 20
         total += sent
         offsets.append(start)
-    assert total <= (size * 15) // 16 and total <= 8 << 20
+    assert total <= (size * 15) // 16 and total <= 64 << 20
     return offsets
 
 
