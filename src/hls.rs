@@ -2,6 +2,7 @@
 pub(crate) mod keyframes;
 pub(crate) mod playlist;
 pub(crate) mod runner;
+pub(crate) mod validate;
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -27,8 +28,9 @@ use crate::{
 pub(crate) use playlist::{HLS_TARGET_SEGMENT_SECS, VodPlaylist};
 use runner::{
     ActiveRunner, cleanup_generation_artifacts, cleanup_unready_segments, kill_and_reap,
-    listed_ready_segments, segment_file_nonempty,
+    listed_ready_segments, reject_if_truncated, segment_file_valid_fmp4,
 };
+use validate::{InitVideoTrack, parse_init_video_track_file};
 
 const WAIT_WINDOW_SEGMENTS: usize = 3;
 const PERMIT_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
@@ -65,7 +67,8 @@ pub(crate) struct HlsRuntimeState {
 
 /// Shared on-demand VOD HLS session controller owned by `Session`.
 pub(crate) struct HlsSession {
-    playlist: VodPlaylist,
+    playlist: Arc<VodPlaylist>,
+    init_video: Option<InitVideoTrack>,
     dir: PathBuf,
     ffmpeg_bin: String,
     max_output_bytes: u64,
@@ -155,12 +158,24 @@ impl HlsSession {
 
         let mut initial_ready: HashSet<usize> =
             listed_ready_segments(&dir, 0).await.into_iter().collect();
-        if !still_running && segment_file_nonempty(&dir, warm_idx).await {
+        if !still_running && segment_file_valid_fmp4(&dir, warm_idx).await {
             initial_ready.insert(warm_idx);
         }
         let init_ok = tokio::fs::metadata(&init_path)
             .await
             .is_ok_and(|m| m.is_file() && m.len() > 0);
+        let init_video = if init_ok {
+            parse_init_video_track_file(&init_path).await
+        } else {
+            None
+        };
+        if !still_running
+            && warm_idx < playlist.segment_count().saturating_sub(1)
+            && initial_ready.contains(&warm_idx)
+            && reject_if_truncated(&dir, warm_idx, &playlist, init_video.as_ref()).await
+        {
+            initial_ready.remove(&warm_idx);
+        }
         if !init_ok || !initial_ready.contains(&warm_idx) {
             if still_running {
                 kill_and_reap(&mut child).await;
@@ -172,6 +187,7 @@ impl HlsSession {
             ));
         }
 
+        let playlist = Arc::new(playlist);
         let notify = Arc::new(Notify::new());
         let state = Arc::new(Mutex::new(HlsRuntimeState {
             generation: 0,
@@ -187,6 +203,8 @@ impl HlsSession {
                 0,
                 warm_idx,
                 initial_ready,
+                Arc::clone(&playlist),
+                init_video,
                 child,
                 stderr,
                 permit,
@@ -205,6 +223,7 @@ impl HlsSession {
 
         let session = Arc::new(Self {
             playlist,
+            init_video,
             dir,
             ffmpeg_bin,
             max_output_bytes,
@@ -243,9 +262,10 @@ impl HlsSession {
         if !ready {
             return Some(false);
         }
-        if segment_file_nonempty(&self.dir, idx).await {
+        if segment_file_valid_fmp4(&self.dir, idx).await {
             return Some(true);
         }
+        let _ = tokio::fs::remove_file(self.dir.join(format!("seg_{idx:05}.m4s"))).await;
         self.state.lock().await.ready_segments.remove(&idx);
         Some(false)
     }
@@ -339,6 +359,8 @@ impl HlsSession {
                             generation,
                             idx,
                             HashSet::new(),
+                            Arc::clone(&self.playlist),
+                            self.init_video,
                             child,
                             stderr,
                             permit,
@@ -360,6 +382,8 @@ impl HlsSession {
         let deadline = expires.min(Instant::now() + PROGRESSIVE_WAIT_LIMIT);
         loop {
             let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             match self.is_ready(idx).await {
                 None => return SegmentOutcome::NotFound,
                 Some(true) => return SegmentOutcome::Ready(seg_path),
@@ -377,10 +401,17 @@ impl HlsSession {
                 if guard.runner.is_none() {
                     let ready = guard.ready_segments.contains(&idx);
                     drop(guard);
-                    if ready && segment_file_nonempty(&self.dir, idx).await {
+                    if ready && segment_file_valid_fmp4(&self.dir, idx).await {
                         return SegmentOutcome::Ready(seg_path);
                     }
-                    return SegmentOutcome::NotFound;
+                    if ready {
+                        let _ = tokio::fs::remove_file(&seg_path).await;
+                        self.state.lock().await.ready_segments.remove(&idx);
+                    }
+                    // Runner exited prematurely or was stopped before producing
+                    // this valid playlist segment; signal retryable 503 so the
+                    // next request spawns a fresh runner cleanly at `idx`.
+                    return SegmentOutcome::RetryLater;
                 }
             }
             if now >= deadline {

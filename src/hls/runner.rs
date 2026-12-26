@@ -1,5 +1,6 @@
-//! Background supervisor, read-ahead cap, atomic readiness tracking, and sliding
-//! disk eviction for VOD HLS runners.
+//! Background supervisor, read-ahead cap, atomic readiness tracking, strict
+//! ISO-BMFF validation, premature-EOF truncation guard, and sliding disk
+//! eviction for VOD HLS runners.
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -11,7 +12,8 @@ use tokio::time::{sleep, timeout};
 
 use crate::process::{StderrRing, enforce_budget};
 
-use super::HlsRuntimeState;
+use super::validate::{InitVideoTrack, inspect_segment_file, is_truncated_premature_segment};
+use super::{HlsRuntimeState, VodPlaylist};
 
 /// Maximum segments retained on disk in the sliding window around `last_requested_idx`.
 pub(crate) const MAX_RETAINED_SEGMENTS: usize = 24;
@@ -34,6 +36,8 @@ impl ActiveRunner {
         generation: u64,
         start_idx: usize,
         initial_ready: HashSet<usize>,
+        playlist: Arc<VodPlaylist>,
+        init_video: Option<InitVideoTrack>,
         child: Child,
         stderr: StderrRing,
         permit: OwnedSemaphorePermit,
@@ -48,6 +52,8 @@ impl ActiveRunner {
             generation,
             initial_ready,
             highest,
+            playlist,
+            init_video,
             child,
             stderr,
             permit,
@@ -97,6 +103,8 @@ async fn supervise_runner(
     generation: u64,
     mut local_ready: HashSet<usize>,
     mut highest_ready: Option<usize>,
+    playlist: Arc<VodPlaylist>,
+    init_video: Option<InitVideoTrack>,
     mut child: Child,
     mut stderr: StderrRing,
     permit: OwnedSemaphorePermit,
@@ -117,10 +125,45 @@ async fn supervise_runner(
             _ = sleep(Duration::from_millis(50)) => {}
         }
 
+        // Check process exit BEFORE publishing newly listed segments so a
+        // truncated trailing segment emitted on premature EOF is never exposed
+        // in `ready_segments` prior to validation.
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                handle_runner_exit(
+                    status,
+                    generation,
+                    &dir,
+                    &playlist,
+                    init_video.as_ref(),
+                    &mut local_ready,
+                    &mut highest_ready,
+                    &mut stderr,
+                    &state,
+                    &notify,
+                )
+                .await;
+                return;
+            }
+            Ok(None) => {}
+            Err(_) => {
+                kill_and_reap(&mut child).await;
+                finish_runner_cleanup(&dir, generation, &state, &notify, None).await;
+                return;
+            }
+        }
+
         // Advance ready segments strictly from gen_N.m3u8 (appended only after
-        // FFmpeg closes seg_XXXXX.m4s).
-        let (newly_ready, progressed) =
-            sync_listed_segments(&dir, generation, &mut local_ready, &mut highest_ready).await;
+        // FFmpeg closes seg_XXXXX.m4s) with ISO-BMFF structural validation.
+        let (newly_ready, progressed) = sync_listed_segments(
+            &dir,
+            generation,
+            &playlist,
+            init_video.as_ref(),
+            &mut local_ready,
+            &mut highest_ready,
+        )
+        .await;
 
         let (last_req, idle_elapsed, closed, evicted) = {
             let mut guard = state.lock().await;
@@ -155,46 +198,6 @@ async fn supervise_runner(
             return;
         }
 
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                if status.success() {
-                    // Re-parse gen_N.m3u8 once more so the final closed segment is recorded
-                    // before gen_N.m3u8 is cleaned up.
-                    let (final_new, _) = sync_listed_segments(
-                        &dir,
-                        generation,
-                        &mut local_ready,
-                        &mut highest_ready,
-                    )
-                    .await;
-                    if !final_new.is_empty() {
-                        let mut guard = state.lock().await;
-                        guard.ready_segments.extend(final_new);
-                        if let Some(runner) = guard.runner.as_mut()
-                            && runner.generation == generation
-                        {
-                            runner.highest_ready_idx = highest_ready;
-                        }
-                    }
-                    finish_runner_cleanup(&dir, generation, &state, &notify, None).await;
-                } else {
-                    let detail = stderr.drain_sanitized().await;
-                    let msg = match detail {
-                        Some(tail) => format!("hls runner exited ({status}): {tail}"),
-                        None => format!("hls runner exited ({status})"),
-                    };
-                    finish_runner_cleanup(&dir, generation, &state, &notify, Some(msg)).await;
-                }
-                return;
-            }
-            Ok(None) => {}
-            Err(_) => {
-                kill_and_reap(&mut child).await;
-                finish_runner_cleanup(&dir, generation, &state, &notify, None).await;
-                return;
-            }
-        }
-
         let ahead_limit =
             highest_ready.is_some_and(|h| h >= last_req.saturating_add(READ_AHEAD_CAP));
         if ahead_limit || idle_elapsed >= RUNNER_IDLE_TIMEOUT {
@@ -203,6 +206,121 @@ async fn supervise_runner(
             return;
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_runner_exit(
+    status: std::process::ExitStatus,
+    generation: u64,
+    dir: &Path,
+    playlist: &VodPlaylist,
+    init_video: Option<&InitVideoTrack>,
+    local_ready: &mut HashSet<usize>,
+    highest_ready: &mut Option<usize>,
+    stderr: &mut StderrRing,
+    state: &Arc<Mutex<HlsRuntimeState>>,
+    notify: &Arc<Notify>,
+) {
+    let last_playlist_idx = playlist.segment_count().saturating_sub(1);
+    if !status.success() {
+        // Do NOT trust any newly appearing final segment from gen_N.m3u8 on
+        // non-zero exit; also reject the highest previously listed segment if
+        // it is truncated.
+        if let Some(h) = *highest_ready
+            && h < last_playlist_idx
+            && reject_if_truncated(dir, h, playlist, init_video).await
+        {
+            local_ready.remove(&h);
+            *highest_ready = local_ready.iter().copied().max();
+            let mut guard = state.lock().await;
+            guard.ready_segments.remove(&h);
+            if let Some(runner) = guard.runner.as_mut()
+                && runner.generation == generation
+            {
+                runner.highest_ready_idx = *highest_ready;
+            }
+        }
+        let detail = stderr.drain_sanitized().await;
+        let msg = match detail {
+            Some(tail) => format!("hls runner exited ({status}): {tail}"),
+            None => format!("hls runner exited ({status})"),
+        };
+        finish_runner_cleanup(dir, generation, state, notify, Some(msg)).await;
+        return;
+    }
+
+    // Re-parse gen_N.m3u8 for any newly closed segments (validating ISO-BMFF
+    // boxes and deleting empty/24-byte mfra-only files immediately), without
+    // publishing to shared state until the premature-EOF check completes.
+    let (mut final_new, _) = sync_listed_segments(
+        dir,
+        generation,
+        playlist,
+        init_video,
+        local_ready,
+        highest_ready,
+    )
+    .await;
+    let premature_eof = highest_ready.is_none_or(|h| h < last_playlist_idx);
+    let mut rejected_idx: Option<usize> = None;
+
+    if premature_eof
+        && let Some(h) = *highest_ready
+        && reject_if_truncated(dir, h, playlist, init_video).await
+    {
+        tracing::warn!(
+            generation,
+            segment_idx = h,
+            playlist_segments = playlist.segment_count(),
+            "rejected truncated trailing HLS segment after premature runner EOF"
+        );
+        rejected_idx = Some(h);
+        final_new.retain(|&idx| idx != h);
+        local_ready.remove(&h);
+        *highest_ready = local_ready.iter().copied().max();
+    }
+
+    if !final_new.is_empty() || rejected_idx.is_some() {
+        let mut guard = state.lock().await;
+        if let Some(bad) = rejected_idx {
+            guard.ready_segments.remove(&bad);
+        }
+        guard.ready_segments.extend(final_new);
+        if let Some(runner) = guard.runner.as_mut()
+            && runner.generation == generation
+        {
+            runner.highest_ready_idx = *highest_ready;
+        }
+    }
+
+    let last_error = premature_eof.then(|| {
+        format!(
+            "hls runner exited prematurely before final segment ({}/{})",
+            highest_ready.map_or(0, |h| h + 1),
+            playlist.segment_count()
+        )
+    });
+    finish_runner_cleanup(dir, generation, state, notify, last_error).await;
+}
+
+/// Inspect `seg_{idx:05}.m4s` against its expected playlist duration; delete it
+/// and return `true` if invalid or severely truncated.
+pub(crate) async fn reject_if_truncated(
+    dir: &Path,
+    idx: usize,
+    playlist: &VodPlaylist,
+    init_video: Option<&InitVideoTrack>,
+) -> bool {
+    let path = dir.join(format!("seg_{idx:05}.m4s"));
+    let expected = playlist.segment_duration(idx).unwrap_or(0.0);
+    let truncated = match inspect_segment_file(&path).await {
+        None => true,
+        Some(stats) => is_truncated_premature_segment(&stats, expected, init_video),
+    };
+    if truncated {
+        let _ = tokio::fs::remove_file(&path).await;
+    }
+    truncated
 }
 
 async fn finish_runner_cleanup(
@@ -234,10 +352,18 @@ async fn finish_runner_cleanup(
 async fn sync_listed_segments(
     dir: &Path,
     generation: u64,
+    playlist: &VodPlaylist,
+    init_video: Option<&InitVideoTrack>,
     local_ready: &mut HashSet<usize>,
     highest_ready: &mut Option<usize>,
 ) -> (Vec<usize>, bool) {
-    let listed = listed_ready_segments(dir, generation).await;
+    let listed = listed_ready_segments_checked(
+        dir,
+        generation,
+        Some(local_ready),
+        Some((playlist, init_video)),
+    )
+    .await;
     let mut newly_ready = Vec::new();
     for idx in listed {
         if local_ready.insert(idx) {
@@ -250,8 +376,18 @@ async fn sync_listed_segments(
 }
 
 /// Return every segment index listed in `gen_{generation}.m3u8` whose
-/// `seg_XXXXX.m4s` file exists and is non-empty on disk.
+/// `seg_XXXXX.m4s` file exists and passes strict ISO-BMFF fMP4 validation.
+/// Listed files that fail validation are deleted from disk and excluded.
 pub(crate) async fn listed_ready_segments(dir: &Path, generation: u64) -> Vec<usize> {
+    listed_ready_segments_checked(dir, generation, None, None).await
+}
+
+async fn listed_ready_segments_checked(
+    dir: &Path,
+    generation: u64,
+    already_validated: Option<&HashSet<usize>>,
+    truncation_ctx: Option<(&VodPlaylist, Option<&InitVideoTrack>)>,
+) -> Vec<usize> {
     let playlist_path = dir.join(format!("gen_{generation}.m3u8"));
     let Ok(contents) = tokio::fs::read_to_string(&playlist_path).await else {
         return Vec::new();
@@ -265,20 +401,41 @@ pub(crate) async fn listed_ready_segments(dir: &Path, generation: u64) -> Vec<us
         let Some(name) = Path::new(line).file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if let Some(idx) = parse_segment_index(name)
-            && segment_file_nonempty(dir, idx).await
-        {
+        let Some(idx) = parse_segment_index(name) else {
+            continue;
+        };
+        if already_validated.is_some_and(|set| set.contains(&idx)) {
+            continue;
+        }
+        let path = dir.join(format!("seg_{idx:05}.m4s"));
+        let valid = match inspect_segment_file(&path).await {
+            None => false,
+            Some(stats) => match truncation_ctx {
+                Some((playlist, init_video))
+                    if idx < playlist.segment_count().saturating_sub(1) =>
+                {
+                    let expected = playlist.segment_duration(idx).unwrap_or(0.0);
+                    !is_truncated_premature_segment(&stats, expected, init_video)
+                }
+                _ => true,
+            },
+        };
+        if valid {
             ready.push(idx);
+        } else if tokio::fs::remove_file(&path).await.is_ok() {
+            tracing::warn!(
+                generation,
+                segment_idx = idx,
+                "removed invalid or truncated HLS segment failed ISO-BMFF validation"
+            );
         }
     }
     ready
 }
 
-pub(crate) async fn segment_file_nonempty(dir: &Path, idx: usize) -> bool {
+pub(crate) async fn segment_file_valid_fmp4(dir: &Path, idx: usize) -> bool {
     let path = dir.join(format!("seg_{idx:05}.m4s"));
-    tokio::fs::metadata(&path)
-        .await
-        .is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+    inspect_segment_file(&path).await.is_some()
 }
 
 pub(crate) fn parse_segment_index(name: &str) -> Option<usize> {
@@ -348,26 +505,46 @@ fn pick_eviction_victims(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hls::validate::{
+        build_test_fmp4_segment, build_test_init_mp4, parse_init_video_track,
+    };
 
     #[tokio::test]
-    async fn atomic_readiness_requires_playlist_entry_and_cleans_unready_partials() {
+    async fn atomic_readiness_requires_valid_fmp4_playlist_entry_and_deletes_invalid_segments() {
         let dir = tempfile::tempdir().unwrap();
-        // In-flight seg_00001.m4s written to disk BEFORE gen_0.m3u8 lists it must NOT be ready.
-        tokio::fs::write(dir.path().join("seg_00000.m4s"), b"moof0mdat0")
+        let valid0 = build_test_fmp4_segment(1, 96, 1000, &[0x11; 64]);
+        let valid1 = build_test_fmp4_segment(1, 96, 1000, &[0x22; 64]);
+        // Exact 24-byte mfra/mfro-only empty trailer.
+        let mut mfra_only = Vec::new();
+        mfra_only.extend_from_slice(&24u32.to_be_bytes());
+        mfra_only.extend_from_slice(b"mfra");
+        mfra_only.extend_from_slice(&16u32.to_be_bytes());
+        mfra_only.extend_from_slice(b"mfro");
+        mfra_only.extend_from_slice(&[0, 0, 0, 0]);
+        mfra_only.extend_from_slice(&24u32.to_be_bytes());
+        assert_eq!(mfra_only.len(), 24);
+
+        // In-flight seg_00001.m4s written BEFORE gen_0.m3u8 lists it must NOT be ready.
+        tokio::fs::write(dir.path().join("seg_00000.m4s"), &valid0)
             .await
             .unwrap();
         tokio::fs::write(dir.path().join("seg_00001.m4s"), b"partial_in_flight")
             .await
             .unwrap();
+        tokio::fs::write(dir.path().join("seg_00002.m4s"), &mfra_only)
+            .await
+            .unwrap();
         tokio::fs::write(
             dir.path().join("gen_0.m3u8"),
-            "#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:6.0,\nseg_00000.m4s\n",
+            "#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:4.0,\nseg_00000.m4s\n#EXTINF:4.0,\nseg_00002.m4s\n",
         )
         .await
         .unwrap();
 
         let listed = listed_ready_segments(dir.path(), 0).await;
         assert_eq!(listed, vec![0]);
+        // Invalid 24-byte mfra-only seg_00002.m4s must be deleted immediately.
+        assert!(!dir.path().join("seg_00002.m4s").exists());
 
         // Stopping early deletes unlisted partial seg_00001.m4s while keeping ready seg_00000.m4s.
         let ready: HashSet<usize> = listed.into_iter().collect();
@@ -375,17 +552,39 @@ mod tests {
         assert!(dir.path().join("seg_00000.m4s").exists());
         assert!(!dir.path().join("seg_00001.m4s").exists());
 
-        // Once FFmpeg closes seg_00001.m4s and appends it to gen_0.m3u8, it becomes ready.
-        tokio::fs::write(dir.path().join("seg_00001.m4s"), b"moof1mdat1")
+        // Once FFmpeg closes valid seg_00001.m4s and appends it to gen_0.m3u8, it becomes ready.
+        tokio::fs::write(dir.path().join("seg_00001.m4s"), &valid1)
             .await
             .unwrap();
         tokio::fs::write(
             dir.path().join("gen_0.m3u8"),
-            "#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:6.0,\nseg_00000.m4s\n#EXTINF:6.0,\nseg_00001.m4s\n",
+            "#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:4.0,\nseg_00000.m4s\n#EXTINF:4.0,\nseg_00001.m4s\n",
         )
         .await
         .unwrap();
         assert_eq!(listed_ready_segments(dir.path(), 0).await, vec![0, 1]);
+    }
+
+    #[tokio::test]
+    async fn premature_truncation_guard_deletes_short_trailing_segment_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let playlist = VodPlaylist::uniform(20.0, 4.0);
+        let init = parse_init_video_track(&build_test_init_mp4(1, 24000, 1000)).unwrap();
+
+        let full_seg = build_test_fmp4_segment(1, 96, 1000, &[0xaa; 64]);
+        let truncated_seg = build_test_fmp4_segment(1, 1, 1000, &[0xbb; 32]);
+        tokio::fs::write(dir.path().join("seg_00000.m4s"), &full_seg)
+            .await
+            .unwrap();
+        tokio::fs::write(dir.path().join("seg_00001.m4s"), &truncated_seg)
+            .await
+            .unwrap();
+
+        assert!(!reject_if_truncated(dir.path(), 0, &playlist, Some(&init)).await);
+        assert!(dir.path().join("seg_00000.m4s").exists());
+
+        assert!(reject_if_truncated(dir.path(), 1, &playlist, Some(&init)).await);
+        assert!(!dir.path().join("seg_00001.m4s").exists());
     }
 
     #[test]

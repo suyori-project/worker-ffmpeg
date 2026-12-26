@@ -787,10 +787,19 @@ if mode == "fail":
     sys.stderr.flush()
     sys.exit(1)
 pathlib.Path({pid_file:?}).write_text(str(os.getpid()))
+import struct
+def box(kind, payload):
+    return struct.pack(">I", 8 + len(payload)) + kind + payload
+def valid_seg(samples=96, dur=1000):
+    mfhd = box(b"mfhd", struct.pack(">II", 0, 1))
+    tfhd = box(b"tfhd", struct.pack(">III", 0x000008, 1, dur))
+    trun = box(b"trun", struct.pack(">II", 0x000100, samples) + struct.pack(f">{{samples}}I", *([dur] * samples)))
+    moof = box(b"moof", mfhd + box(b"traf", tfhd + trun))
+    return moof + box(b"mdat", b"x" * 64)
 out_dir = pathlib.Path(args[-1]).parent
 (out_dir / "init.mp4").write_bytes(b"ftypinitmoov")
-(out_dir / "seg_00000.m4s").write_bytes(b"moofseg0mdat")
-(out_dir / "gen_0.m3u8").write_text('#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:6.0,\nseg_00000.m4s\n')
+(out_dir / "seg_00000.m4s").write_bytes(valid_seg())
+(out_dir / "gen_0.m3u8").write_text('#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:4.0,\nseg_00000.m4s\n')
 time.sleep(30)
 "#
         ),
@@ -886,6 +895,271 @@ time.sleep(30)
         "leaked loopback URL in stderr: {msg}"
     );
 
+    worker.shutdown().await;
+    http_task.abort();
+    origin_task.abort();
+}
+
+#[tokio::test]
+async fn premature_eof_rejects_mfra_and_truncated_segment_returns_503_and_recovers_on_retry() {
+    let temp = tempfile::tempdir().unwrap();
+    let media_dir = temp.path().join("media");
+    std::fs::create_dir_all(&media_dir).unwrap();
+    std::fs::write(
+        media_dir.join("ep.mkv"),
+        vec![0x1a, 0x45, 0xdf, 0xa3, 0, 0, 0, 0],
+    )
+    .unwrap();
+    let (origin, origin_task) = start_file_server(Arc::new(media_dir)).await;
+
+    let ffprobe_shim = temp.path().join("ffprobe-shim");
+    let ffmpeg_shim = temp.path().join("ffmpeg-shim");
+    let order_log = temp.path().join("spawn_order.log");
+    let run_count = temp.path().join("run_count.txt");
+    let trigger_eof = temp.path().join("trigger_eof");
+
+    write_exec(
+        &ffprobe_shim,
+        r#"#!/usr/bin/env python3
+import json, sys
+if "-version" in sys.argv:
+    sys.exit(0)
+is_source = any(a.startswith("http://127.0.0.1:") for a in sys.argv[1:])
+if is_source:
+    data = {
+        "format": {"format_name": "matroska,webm", "duration": "24.0"},
+        "streams": [
+            {"index": 0, "codec_type": "video", "codec_name": "h264", "width": 320, "height": 180, "pix_fmt": "yuv420p"},
+            {"index": 1, "codec_type": "audio", "codec_name": "aac", "channels": 2},
+            {"index": 2, "codec_type": "subtitle", "codec_name": "ass", "tags": {"language": "eng"}},
+        ],
+    }
+else:
+    data = {
+        "format": {"format_name": "mov,mp4,m4a,3gp,3g2,mj2", "duration": "4.0"},
+        "streams": [
+            {"index": 0, "codec_type": "video", "codec_name": "h264", "width": 320, "height": 180, "pix_fmt": "yuv420p"},
+            {"index": 1, "codec_type": "audio", "codec_name": "aac", "channels": 2},
+        ],
+        "packets": [{"stream_index": 0, "size": "256"}],
+    }
+sys.stdout.write(json.dumps(data))
+"#,
+    );
+
+    // Shim simulates:
+    // - Generation 0 (start_number=0): emits valid init.mp4 (timescale=24000), valid seg_00000 (96 frames = 4.0s),
+    //   then waits briefly before simulating a mid-stream upstream 502 / premature EOF by writing:
+    //   - seg_00001.m4s: truncated 1-frame (41ms) segment,
+    //   - seg_00002.m4s: 24-byte mfra/mfro-only empty trailer,
+    //   listing both in gen_0.m3u8 and exiting 0!
+    // - Generation 1 (retry for seg_00001): emits clean full 4.0s seg_00001 and seg_00002!
+    // - Subtitle pass1 (`-vn -an`): logs spawn order so we verify it ran AFTER seg_00000 existed!
+    write_exec(
+        &ffmpeg_shim,
+        &format!(
+            r##"#!/usr/bin/env python3
+import pathlib, struct, sys, time
+args = sys.argv[1:]
+if "-version" in args or ("-f" in args and "null" in args):
+    sys.exit(0)
+
+def box(kind, payload):
+    return struct.pack(">I", 8 + len(payload)) + kind + payload
+
+def build_init(track_id=1, timescale=24000, default_dur=1000):
+    ftyp = box(b"ftyp", b"iso5\x00\x00\x00\x01iso5")
+    tkhd = bytearray(24)
+    tkhd[12:16] = struct.pack(">I", track_id)
+    mdhd = bytearray(20)
+    mdhd[12:16] = struct.pack(">I", timescale)
+    hdlr = bytearray(16)
+    hdlr[8:12] = b"vide"
+    mdia = box(b"mdia", box(b"mdhd", bytes(mdhd)) + box(b"hdlr", bytes(hdlr)))
+    trak = box(b"trak", box(b"tkhd", bytes(tkhd)) + mdia)
+    trex = bytearray(24)
+    trex[4:8] = struct.pack(">I", track_id)
+    trex[12:16] = struct.pack(">I", default_dur)
+    moov = box(b"moov", trak + box(b"mvex", box(b"trex", bytes(trex))))
+    return ftyp + moov
+
+def build_seg(samples, dur=1000):
+    mfhd = box(b"mfhd", struct.pack(">II", 0, 1))
+    tfhd = box(b"tfhd", struct.pack(">III", 0x000008, 1, dur))
+    trun = box(b"trun", struct.pack(">II", 0x000100, samples) + struct.pack(f">{{samples}}I", *([dur] * samples)))
+    return box(b"moof", mfhd + box(b"traf", tfhd + trun)) + box(b"mdat", b"v" * 128)
+
+def build_mfra_only():
+    mfro = box(b"mfro", struct.pack(">II", 0, 24))
+    return box(b"mfra", mfro)
+
+if "-vn" in args and "-an" in args:
+    out = [pathlib.Path(a) for a in args if a.endswith(".part")][0]
+    seg0_ready = (out.parent / "seg_00000.m4s").exists()
+    with open({order_log:?}, "a", encoding="utf-8") as fh:
+        fh.write(f"subtitle:seg0_exists={{seg0_ready}}\n")
+    out.write_bytes(b"[Script Info]\n[Events]\nDialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,Hi\n")
+    sys.exit(0)
+
+out_dir = pathlib.Path(args[-1]).parent
+seg_list = pathlib.Path(args[args.index("-segment_list") + 1])
+start_num = int(args[args.index("-segment_start_number") + 1])
+
+if start_num == 0:
+    with open({order_log:?}, "a", encoding="utf-8") as fh:
+        fh.write("hls_gen0\n")
+    (out_dir / "init.mp4").write_bytes(build_init())
+    (out_dir / "seg_00000.m4s").write_bytes(build_seg(96))
+    seg_list.write_text("#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:4.0,\nseg_00000.m4s\n")
+    # Wait deterministically for the test to enter ensure_segment(1) before emitting premature EOF.
+    trigger = pathlib.Path({trigger_eof:?})
+    deadline = time.monotonic() + 5.0
+    while not trigger.exists() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    # Simulate premature upstream EOF: truncated 1-frame seg_00001 + 24-byte mfra seg_00002, exit 0!
+    (out_dir / "seg_00001.m4s").write_bytes(build_seg(1))
+    (out_dir / "seg_00002.m4s").write_bytes(build_mfra_only())
+    seg_list.write_text(
+        "#EXTM3U\n#EXT-X-VERSION:3\n"
+        "#EXTINF:4.0,\nseg_00000.m4s\n"
+        "#EXTINF:4.0,\nseg_00001.m4s\n"
+        "#EXTINF:4.0,\nseg_00002.m4s\n"
+    )
+    sys.exit(0)
+
+# Recovery generation for seg_00001+
+count = 0
+rc_path = pathlib.Path({run_count:?})
+if rc_path.exists():
+    count = int(rc_path.read_text().strip())
+rc_path.write_text(str(count + 1))
+
+(out_dir / f"seg_{{start_num:05d}}.m4s").write_bytes(build_seg(96))
+(out_dir / f"seg_{{start_num + 1:05d}}.m4s").write_bytes(build_seg(96))
+seg_list.write_text(
+    f"#EXTM3U\n#EXT-X-VERSION:3\n"
+    f"#EXTINF:4.0,\nseg_{{start_num:05d}}.m4s\n"
+    f"#EXTINF:4.0,\nseg_{{start_num + 1:05d}}.m4s\n"
+)
+time.sleep(5)
+"##
+        ),
+    );
+
+    let probe_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let fake_port = probe_listener.local_addr().unwrap().port();
+    drop(probe_listener);
+
+    let cfg = WorkerFfmpegConfig {
+        public_base_url: format!("http://127.0.0.1:{fake_port}"),
+        media_relay_origin: origin.clone(),
+        ffprobe_bin: ffprobe_shim.to_string_lossy().into_owned(),
+        ffmpeg_bin: ffmpeg_shim.to_string_lossy().into_owned(),
+        work_dir: temp.path().join("work"),
+        ..Default::default()
+    };
+    let worker = WorkerFfmpegPlugin::try_new(cfg).unwrap();
+    let (worker_base, http_task) = start_worker_http(&worker).await;
+    let client = test_client(worker.server().into_router());
+    let http = http_client();
+    let rewrite =
+        |url: &str| url.replacen(&format!("http://127.0.0.1:{fake_port}"), &worker_base, 1);
+
+    let started = client
+        .start_transform_session(StartTransformSessionRequest {
+            source_stream: MessageField::some(MediaStreamDescriptor {
+                stream_url: format!("{origin}/media/ep.mkv"),
+                container: "mkv".into(),
+                video_codec: "h264".into(),
+                audio_codec: "aac".into(),
+                width: 320,
+                height: 180,
+                supports_byte_range: true,
+                ..Default::default()
+            }),
+            client: MessageField::some(hls_client(&["h264"], &["aac"])),
+            limits: MessageField::some(permissive_limits()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_view()
+        .to_owned_message();
+    let base_url = rewrite(&started.playlist_or_stream_url)
+        .trim_end_matches("index.m3u8")
+        .to_owned();
+
+    // Verify subtitle_pass1 was deferred until AFTER seg_00000.m4s existed!
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !std::fs::read_to_string(&order_log)
+        .unwrap_or_default()
+        .contains("subtitle:")
+        && Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let order = std::fs::read_to_string(&order_log).unwrap();
+    assert!(
+        order.contains("hls_gen0\nsubtitle:seg0_exists=True"),
+        "expected subtitle_pass1 to spawn after seg_00000 was created, got:\n{order}"
+    );
+
+    // Request seg_00001.m4s while gen_0 is guaranteed alive, then release gen_0 to emit
+    // truncated 1-frame seg_00001 + 24-byte mfra seg_00002 and exit 0 prematurely!
+    // Supervisor MUST delete BOTH invalid/truncated segments and return retryable 503 (NEVER 200 or 404)!
+    let trigger_path = trigger_eof.clone();
+    let release = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let _ = std::fs::write(&trigger_path, b"go");
+    });
+    let first_seg1 = http
+        .get(format!("{base_url}seg_00001.m4s"))
+        .send()
+        .await
+        .unwrap();
+    let _ = release.await;
+    assert_eq!(
+        first_seg1.status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "truncated trailing segment on premature EOF must return 503 RetryLater, not 200 or 404"
+    );
+    assert_eq!(first_seg1.headers().get(header::RETRY_AFTER).unwrap(), "1");
+
+    // Retrying seg_00001.m4s spawns generation 1 cleanly and returns 200 OK with full valid fMP4!
+    let recovered_seg1 = http
+        .get(format!("{base_url}seg_00001.m4s"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(recovered_seg1.status(), StatusCode::OK);
+    let seg1_bytes = recovered_seg1.bytes().await.unwrap();
+    assert!(
+        seg1_bytes.len() > 200,
+        "recovered seg_00001 must be full 96-sample fMP4, got {} bytes",
+        seg1_bytes.len()
+    );
+
+    // And seg_00002.m4s (previously 24-byte mfra-only) is also cleanly replaced and served with 200 OK!
+    let recovered_seg2 = http
+        .get(format!("{base_url}seg_00002.m4s"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(recovered_seg2.status(), StatusCode::OK);
+    let seg2_bytes = recovered_seg2.bytes().await.unwrap();
+    assert!(
+        seg2_bytes.len() > 200,
+        "recovered seg_00002 must not be the deleted 24-byte mfra trailer, got {} bytes",
+        seg2_bytes.len()
+    );
+
+    client
+        .stop_transform_session(StopTransformSessionRequest {
+            transform_session_id: started.transform_session_id,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
     worker.shutdown().await;
     http_task.abort();
     origin_task.abort();

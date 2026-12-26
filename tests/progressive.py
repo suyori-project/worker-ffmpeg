@@ -75,57 +75,48 @@ def fixture(path, run, fonts):
 
 
 def nginx_locations(path, fonts):
-    """Emit throttled nginx locations calibrated to ~5s and ~13s media transfers after font headers."""
+    """Emit throttled nginx locations calibrated to ~5s and ~16s media transfers after font headers."""
     block_size = 512 * 1024
     ttf, otf = fonts()
     font_bytes = ttf.stat().st_size + otf.stat().st_size + 16384
 
-    def block_location(route, filename, target_secs):
+    def stream_location(route, filename, target_secs):
         size = (path / filename).stat().st_size
         media_bytes = max(65536, size - font_bytes)
-        full_rate = max(16384, media_bytes // target_secs)
-        total_blocks = (size + block_size - 1) // block_size
-        unthrottled_head = min(
-            max(1, (font_bytes + 262144 + block_size - 1) // block_size),
-            max(1, total_blocks - 2),
-        )
-        last_block = max(unthrottled_head, total_blocks - 1)
-        unthrottled_starts = [k * block_size for k in range(unthrottled_head)]
-        if last_block > unthrottled_head:
-            unthrottled_starts.append(last_block * block_size)
-        throttled_end = last_block if last_block > unthrottled_head else total_blocks
-        throttled_sizes = [
-            min(block_size, size - k * block_size)
-            for k in range(unthrottled_head, throttled_end)
-        ]
-        # Account for 1-block sequential prefetch (at most 2 middle blocks active concurrently).
-        critical_bytes = max(sum(throttled_sizes[0::2]), sum(throttled_sizes[1::2]), 1)
-        block_rate = max(8192, critical_bytes // target_secs)
-        fast_regex = "|".join(str(offset) for offset in unthrottled_starts)
+        rate = max(16384, media_bytes // target_secs)
+        after_first_block = max(0, font_bytes - block_size)
+        last_block_start = ((size - 1) // block_size) * block_size
+        tail_rule = ""
+        if last_block_start > block_size:
+            tail_rule = f"""
+        if ($http_range ~ "^bytes={last_block_start}-") {{
+            set $t_after {block_size};
+        }}"""
         return f"""    location = /{route} {{
         if ($http_x_fixture != worker) {{ return 403; }}
         set $t_after 0;
-        set $t_rate {block_rate};
         if ($http_range = "") {{
             set $t_after {font_bytes};
-            set $t_rate {full_rate};
         }}
-        if ($http_range ~ "^bytes=(?:{fast_regex})-") {{
+        if ($http_range ~ "^bytes=0-") {{
             set $t_after {font_bytes};
-            set $t_rate {full_rate};
         }}
+        if ($http_range ~ "^bytes={block_size}-") {{
+            set $t_after {after_first_block};
+        }}{tail_rule}
         limit_rate_after $t_after;
-        limit_rate $t_rate;
+        limit_rate {rate};
         alias /media/{filename};
     }}"""
 
     blocks = [
-        block_location(f"throttled-{name}", name, 5)
+        stream_location(f"throttled-{name}", name, 5)
         for name in ("prog-remux.mkv", "prog-audio.mkv", "prog-hevc.mkv")
     ]
-    # Slow transfer (~13s after headers) so waiting range and subtitle requests reliably
-    # cross the 8s PROGRESSIVE_WAIT_LIMIT and receive retryable 503 + Retry-After: 1.
-    blocks.append(block_location("retry-prog-remux.mkv", "prog-remux.mkv", 13))
+    # Slow transfer (~16s after headers) so waiting range and subtitle requests reliably
+    # cross the 8s PROGRESSIVE_WAIT_LIMIT and receive retryable 503 + Retry-After: 1
+    # even when the relay head cache serves cached prefix blocks to decoupled subtitles.
+    blocks.append(stream_location("retry-prog-remux.mkv", "prog-remux.mkv", 16))
     return "\n".join(blocks)
 
 
