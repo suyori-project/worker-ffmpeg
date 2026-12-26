@@ -1,6 +1,6 @@
 //! Dynamic VOD HLS session startup wiring.
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use suyori_contracts::connectrpc::ConnectError;
 use suyori_contracts::suyori::common::v1::{ClientCapabilities, DeliveryMode, HdrProfile};
@@ -18,6 +18,7 @@ use crate::{
     hls::{HLS_TARGET_SEGMENT_SECS, HlsLaunchParams, HlsSession, VodPlaylist, keyframes},
     plan::is_hdr_profile,
     probe::Probe,
+    probe_cache::ProbeCacheKey,
     process::{ManagedProcess, Running, SubtitleBackfill},
     progressive::{OutputState, ReadyProbe},
     source::Relay,
@@ -32,6 +33,9 @@ impl WorkerFfmpegPlugin {
         &self,
         dir: TempDir,
         relay: Arc<Relay>,
+        cache_key: ProbeCacheKey,
+        declared_size: u64,
+        source_expiry: Option<SystemTime>,
         input: Arc<Probe>,
         total_duration: f64,
         start_position_seconds: f64,
@@ -47,7 +51,24 @@ impl WorkerFfmpegPlugin {
         let playlist = if plan.planned_mode == DeliveryMode::DELIVERY_MODE_VIDEO_TRANSCODE {
             VodPlaylist::uniform(total_duration, HLS_TARGET_SEGMENT_SECS)
         } else {
-            match keyframes::extract_keyframes_from_relay(relay.port).await {
+            let kfs = match self
+                .inner
+                .probe_cache
+                .get_keyframes(&cache_key, declared_size)
+                .await
+            {
+                Some(cached) => cached,
+                None => {
+                    let extracted = keyframes::extract_keyframes_from_relay(relay.port).await;
+                    let shared = extracted.as_deref().map(Arc::<[f64]>::from);
+                    self.inner
+                        .probe_cache
+                        .insert_keyframes(cache_key, extracted, declared_size, source_expiry)
+                        .await;
+                    shared
+                }
+            };
+            match kfs {
                 Some(kfs) => {
                     VodPlaylist::from_keyframes(total_duration, &kfs, HLS_TARGET_SEGMENT_SECS)
                 }

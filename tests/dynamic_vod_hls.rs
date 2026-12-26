@@ -409,7 +409,7 @@ async fn real_ffmpeg_dynamic_vod_hls_random_seek_warm_start_hvc1_subtitles_and_t
     assert!(m3u8.contains("#EXT-X-INDEPENDENT-SEGMENTS"), "{m3u8}");
     assert!(m3u8.contains("#EXT-X-MAP:URI=\"init.mp4\""), "{m3u8}");
     assert!(m3u8.contains("#EXT-X-ENDLIST"), "{m3u8}");
-    assert!(m3u8.contains("seg_00010.m4s"), "{m3u8}");
+    assert!(m3u8.contains("seg_00015.m4s"), "{m3u8}");
 
     // Verify TTC font + decoupled ASS subtitle are ready.
     assert_eq!(started.embedded_subtitles.len(), 1);
@@ -467,20 +467,20 @@ async fn real_ffmpeg_dynamic_vod_hls_random_seek_warm_start_hvc1_subtitles_and_t
     let seg0 = seg0_resp.bytes().await.unwrap();
     assert!(seg0.windows(4).any(|w| w == b"moof") && seg0.windows(4).any(|w| w == b"mdat"));
 
-    // Immediately jump to seg_00010.m4s (>60% in!) WITHOUT fetching segments 1..9!
-    let seg10_resp = http
-        .get(format!("{base_url}seg_00010.m4s"))
+    // Immediately jump to seg_00015.m4s (>66% in!) WITHOUT fetching segments 1..14!
+    let seg15_resp = http
+        .get(format!("{base_url}seg_00015.m4s"))
         .send()
         .await
         .unwrap();
-    assert_eq!(seg10_resp.status(), StatusCode::OK);
+    assert_eq!(seg15_resp.status(), StatusCode::OK);
     assert_eq!(
-        seg10_resp.headers().get(header::CONTENT_TYPE).unwrap(),
+        seg15_resp.headers().get(header::CONTENT_TYPE).unwrap(),
         "video/iso.segment"
     );
-    assert!(seg10_resp.headers().get(header::CONTENT_LENGTH).is_some());
-    let seg10 = seg10_resp.bytes().await.unwrap();
-    assert!(seg10.windows(4).any(|w| w == b"moof") && seg10.windows(4).any(|w| w == b"mdat"));
+    assert!(seg15_resp.headers().get(header::CONTENT_LENGTH).is_some());
+    let seg15 = seg15_resp.bytes().await.unwrap();
+    assert!(seg15.windows(4).any(|w| w == b"moof") && seg15.windows(4).any(|w| w == b"mdat"));
 
     // Canonical init.mp4 must remain byte-for-byte intact after seek!
     let init_after = http
@@ -493,8 +493,8 @@ async fn real_ffmpeg_dynamic_vod_hls_random_seek_warm_start_hvc1_subtitles_and_t
         .unwrap();
     assert_eq!(init_before, init_after);
 
-    // Probe seg_00010.m4s with canonical init.mp4 -> real decoded timestamps near 60s!
-    let probed = probe_fmp4_segment(&init_after, &seg10);
+    // Probe seg_00015.m4s with canonical init.mp4 -> real decoded timestamps near 60s!
+    let probed = probe_fmp4_segment(&init_after, &seg15);
     let video_start: f64 = probed["streams"][0]["start_time"]
         .as_str()
         .unwrap()
@@ -507,7 +507,7 @@ async fn real_ffmpeg_dynamic_vod_hls_random_seek_warm_start_hvc1_subtitles_and_t
         .unwrap();
     assert!(
         (57.0..=63.0).contains(&video_start),
-        "expected seg_00010 video start near 60s, got {video_start}: {probed}"
+        "expected seg_00015 video start near 60s, got {video_start}: {probed}"
     );
     assert!(
         (video_start - audio_start).abs() < 0.5,
@@ -565,15 +565,15 @@ async fn real_ffmpeg_dynamic_vod_hls_random_seek_warm_start_hvc1_subtitles_and_t
         .bytes()
         .await
         .unwrap();
-    let hevc_seg10 = http
-        .get(format!("{hevc_base}seg_00010.m4s"))
+    let hevc_seg15 = http
+        .get(format!("{hevc_base}seg_00015.m4s"))
         .send()
         .await
         .unwrap()
         .bytes()
         .await
         .unwrap();
-    let hevc_probed = probe_fmp4_segment(&hevc_init, &hevc_seg10);
+    let hevc_probed = probe_fmp4_segment(&hevc_init, &hevc_seg15);
     assert_eq!(hevc_probed["streams"][0]["codec_name"], "hevc");
     assert_eq!(hevc_probed["streams"][0]["codec_tag_string"], "hvc1");
     let hevc_start: f64 = hevc_probed["streams"][0]["start_time"]
@@ -583,7 +583,7 @@ async fn real_ffmpeg_dynamic_vod_hls_random_seek_warm_start_hvc1_subtitles_and_t
         .unwrap();
     assert!(
         (56.0..=63.0).contains(&hevc_start),
-        "expected warm-start HEVC seg_00010 near 60s, got {hevc_start}"
+        "expected warm-start HEVC seg_00015 near 60s, got {hevc_start}"
     );
     client
         .stop_transform_session(StopTransformSessionRequest {
@@ -593,7 +593,7 @@ async fn real_ffmpeg_dynamic_vod_hls_random_seek_warm_start_hvc1_subtitles_and_t
         .await
         .unwrap();
 
-    // 3. MP4 source with stss/stts/mdhd keyframe parsing + VideoTranscode seek to seg_00010.m4s.
+    // 3. MP4 source with stss/stts/mdhd keyframe parsing + VideoTranscode seek to seg_00015.m4s.
     let mut tc_client = hls_client(&["h264"], &["aac"]);
     tc_client.max_height = 120;
     let mp4_started = client
@@ -631,15 +631,15 @@ async fn real_ffmpeg_dynamic_vod_hls_random_seek_warm_start_hvc1_subtitles_and_t
         .bytes()
         .await
         .unwrap();
-    let mp4_seg10 = http
-        .get(format!("{mp4_base}seg_00010.m4s"))
+    let mp4_seg15 = http
+        .get(format!("{mp4_base}seg_00015.m4s"))
         .send()
         .await
         .unwrap()
         .bytes()
         .await
         .unwrap();
-    let mp4_probed = probe_fmp4_segment(&mp4_init, &mp4_seg10);
+    let mp4_probed = probe_fmp4_segment(&mp4_init, &mp4_seg15);
     let tc_start: f64 = mp4_probed["streams"][0]["start_time"]
         .as_str()
         .unwrap()
@@ -647,7 +647,7 @@ async fn real_ffmpeg_dynamic_vod_hls_random_seek_warm_start_hvc1_subtitles_and_t
         .unwrap();
     assert!(
         (59.0..=61.0).contains(&tc_start),
-        "expected transcoded seg_00010 near 60s, got {tc_start}"
+        "expected transcoded seg_00015 near 60s, got {tc_start}"
     );
     client
         .stop_transform_session(StopTransformSessionRequest {

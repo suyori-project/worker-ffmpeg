@@ -22,6 +22,8 @@ use crate::{
 mod metadata;
 
 const MAX_METADATA_BYTES: u64 = 1 << 20;
+const FAST_SOURCE_PROBESIZE: &str = "1048576";
+const FAST_SOURCE_ANALYZEDURATION: &str = "1000000";
 const FIELDS: &str = concat!(
     "stream=index,codec_type,codec_name,width,height,color_transfer,channels,extradata_size",
     ",pix_fmt,bits_per_raw_sample",
@@ -137,11 +139,35 @@ impl Probe {
     }
 
     pub async fn source(cfg: &WorkerFfmpegConfig, port: u16) -> Result<Self, ConnectError> {
+        if let Ok(fast) = Self::run_source(cfg, port, true).await
+            && fast.is_usable_fast_source()
+        {
+            return Ok(fast);
+        }
+        Self::run_source(cfg, port, false).await
+    }
+
+    async fn run_source(
+        cfg: &WorkerFfmpegConfig,
+        port: u16,
+        bounded: bool,
+    ) -> Result<Self, ConnectError> {
         let mut command = Command::new(&cfg.ffprobe_bin);
-        command
-            .args(["-v", "error", "-show_entries", FIELDS, "-of", "json"])
-            .args(input_args(port));
+        command.args(["-v", "error", "-show_entries", FIELDS, "-of", "json"]);
+        if bounded {
+            command.args([
+                "-probesize",
+                FAST_SOURCE_PROBESIZE,
+                "-analyzeduration",
+                FAST_SOURCE_ANALYZEDURATION,
+            ]);
+        }
+        command.args(input_args(port));
         Self::run(command).await
+    }
+
+    fn is_usable_fast_source(&self) -> bool {
+        self.describe().is_ok() && self.duration(0.0).is_some() && self.is_complete_for_transform()
     }
 
     pub async fn output(cfg: &WorkerFfmpegConfig, path: &Path) -> Result<Self, ConnectError> {
@@ -437,5 +463,82 @@ mod tests {
         assert_eq!(marks[1].title, "Ending");
         assert_eq!(probe.duration(4.0), Some(8.5));
         assert_eq!(probe.duration(13.0), None);
+    }
+
+    #[tokio::test]
+    async fn source_probe_uses_fast_bounded_pass_and_falls_back_when_incomplete() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("invocations.log");
+        let mode_path = dir.path().join("mode.txt");
+        let shim = dir.path().join("ffprobe-shim");
+        std::fs::write(
+            &shim,
+            format!(
+                r#"#!/usr/bin/env python3
+import json, sys
+args = sys.argv[1:]
+bounded = "-probesize" in args and "1048576" in args and "-analyzeduration" in args and "1000000" in args
+with open({log_path:?}, "a", encoding="utf-8") as fh:
+    fh.write(("fast\n") if bounded else ("full\n"))
+mode = open({mode_path:?}, encoding="utf-8").read().strip()
+if mode == "fast_missing_duration" and bounded:
+    data = {{
+        "format": {{"format_name": "matroska,webm"}},
+        "streams": [
+            {{"index": 0, "codec_type": "video", "codec_name": "h264", "width": 1920, "height": 1080, "pix_fmt": "yuv420p"}},
+            {{"index": 1, "codec_type": "audio", "codec_name": "aac", "channels": 2}},
+        ],
+    }}
+elif mode == "fast_missing_video" and bounded:
+    data = {{
+        "format": {{"format_name": "matroska,webm", "duration": "120.0"}},
+        "streams": [
+            {{"index": 1, "codec_type": "audio", "codec_name": "aac", "channels": 2}},
+        ],
+    }}
+else:
+    data = {{
+        "format": {{"format_name": "matroska,webm", "duration": "120.0"}},
+        "streams": [
+            {{"index": 0, "codec_type": "video", "codec_name": "h264", "width": 1920, "height": 1080, "pix_fmt": "yuv420p"}},
+            {{"index": 1, "codec_type": "audio", "codec_name": "aac", "channels": 2}},
+        ],
+    }}
+sys.stdout.write(json.dumps(data))
+"#
+            ),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&shim).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&shim, perms).unwrap();
+
+        let cfg = WorkerFfmpegConfig {
+            ffprobe_bin: shim.to_string_lossy().into_owned(),
+            media_relay_origin: "http://127.0.0.1:8080".into(),
+            ..Default::default()
+        };
+
+        // Complete fast probe returns immediately with 1 invocation.
+        std::fs::write(&mode_path, "complete").unwrap();
+        let p = Probe::source(&cfg, 9999).await.unwrap();
+        assert_eq!(p.duration(0.0), Some(120.0));
+        assert_eq!(std::fs::read_to_string(&log_path).unwrap(), "fast\n");
+
+        // Missing duration on fast pass triggers automatic unbounded fallback.
+        std::fs::remove_file(&log_path).unwrap();
+        std::fs::write(&mode_path, "fast_missing_duration").unwrap();
+        let p = Probe::source(&cfg, 9999).await.unwrap();
+        assert_eq!(p.duration(0.0), Some(120.0));
+        assert_eq!(std::fs::read_to_string(&log_path).unwrap(), "fast\nfull\n");
+
+        // Missing video track on fast pass triggers automatic unbounded fallback.
+        std::fs::remove_file(&log_path).unwrap();
+        std::fs::write(&mode_path, "fast_missing_video").unwrap();
+        let p = Probe::source(&cfg, 9999).await.unwrap();
+        assert!(p.video().is_ok());
+        assert_eq!(std::fs::read_to_string(&log_path).unwrap(), "fast\nfull\n");
     }
 }

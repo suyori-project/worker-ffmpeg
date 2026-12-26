@@ -1,5 +1,6 @@
 //! Short-lived loopback relay. Keep credentials and signed input URLs out of
-//! FFmpeg argv, forbid redirects, and preserve source range requests.
+//! FFmpeg argv, forbid redirects, and cache aligned byte-range blocks across
+//! probe, keyframe parsing, subtitles, and seek restarts.
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -8,17 +9,19 @@ use suyori_contracts::connectrpc::ConnectError;
 use suyori_contracts::suyori::plugin::v1::MediaStreamDescriptor;
 use suyori_plugin_sdk::axum::{
     Router,
-    body::Body,
     extract::State,
     http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header::*},
     response::Response,
     routing::get,
 };
-use tokio::{net::TcpListener, task::JoinHandle};
+use tokio::{net::TcpListener, sync::watch, task::JoinHandle};
 
 use crate::{WorkerFfmpegConfig, probe_cache::ProbeCacheKey};
 
+mod cache;
 mod range;
+
+use cache::BlockCache;
 
 pub(crate) struct Upstream {
     url: Url,
@@ -112,15 +115,24 @@ impl Upstream {
     }
 
     pub(crate) async fn relay(self) -> Result<Relay, ConnectError> {
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let cache = BlockCache::new(Self::client()?, self, shutdown_rx);
         let router = Router::new()
             .route("/input", get(proxy))
-            .with_state(Arc::new((Self::client()?, self)));
-        Relay::bind(router).await
+            .with_state(Arc::clone(&cache));
+        Relay::bind_with_cache(router, Some((cache, shutdown_tx))).await
     }
 }
 
 impl Relay {
     async fn bind(router: Router) -> Result<Self, ConnectError> {
+        Self::bind_with_cache(router, None).await
+    }
+
+    async fn bind_with_cache(
+        router: Router,
+        cache: Option<(Arc<BlockCache>, watch::Sender<bool>)>,
+    ) -> Result<Self, ConnectError> {
         let listener = TcpListener::bind(("127.0.0.1", 0))
             .await
             .map_err(|_| ConnectError::unavailable("cannot bind input relay"))?;
@@ -131,44 +143,29 @@ impl Relay {
         let task = tokio::spawn(async move {
             let _ = suyori_plugin_sdk::axum::serve(listener, router).await;
         });
-        Ok(Relay { port, task })
+        Ok(Relay { port, task, cache })
     }
 }
 
 pub(crate) struct Relay {
     pub port: u16,
     task: JoinHandle<()>,
+    cache: Option<(Arc<BlockCache>, watch::Sender<bool>)>,
 }
 impl Drop for Relay {
     fn drop(&mut self) {
+        if let Some((cache, shutdown_tx)) = self.cache.take() {
+            let _ = shutdown_tx.send(true);
+            cache.abort_prefetches();
+        }
         self.task.abort();
     }
 }
 
 async fn proxy(
-    State(state): State<Arc<(Client, Upstream)>>,
+    State(cache): State<Arc<BlockCache>>,
     method: Method,
     request: HeaderMap,
 ) -> Result<Response, StatusCode> {
-    let (client, source) = state.as_ref();
-    let mut upstream = source.request(client, method);
-    if let Some(range) = request.get(RANGE) {
-        upstream = upstream.header(RANGE, range);
-    }
-    let response = upstream.send().await.map_err(|_| StatusCode::BAD_GATEWAY)?;
-    if !matches!(
-        response.status(),
-        StatusCode::OK | StatusCode::PARTIAL_CONTENT | StatusCode::RANGE_NOT_SATISFIABLE
-    ) {
-        return Err(StatusCode::BAD_GATEWAY);
-    }
-    let mut builder = Response::builder().status(response.status());
-    for name in [CONTENT_TYPE, CONTENT_LENGTH, CONTENT_RANGE, ACCEPT_RANGES] {
-        if let Some(value) = response.headers().get(&name) {
-            builder = builder.header(name, value);
-        }
-    }
-    builder
-        .body(Body::from_stream(response.bytes_stream()))
-        .map_err(|_| StatusCode::BAD_GATEWAY)
+    cache.handle_request(method, request).await
 }

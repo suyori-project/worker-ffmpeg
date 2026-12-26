@@ -135,7 +135,7 @@ args = sys.argv[1:]
 if "-version" in args:
     print("ffprobe version test")
     sys.exit(0)
-is_inspect = "-probesize" in args
+is_inspect = "-print_format" in args
 is_source = (not is_inspect) and any(a.startswith("http://127.0.0.1:") for a in args)
 with open({log_path:?}, "a", encoding="utf-8") as fh:
     if is_inspect:

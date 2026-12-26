@@ -79,8 +79,22 @@ impl CachedProbe {
     }
 }
 
+struct CachedKeyframes {
+    keyframes: Option<Arc<[f64]>>,
+    declared_size: u64,
+    expires_at: Instant,
+    last_access: u64,
+}
+
+impl CachedKeyframes {
+    fn matches_size(&self, requested_size: u64) -> bool {
+        requested_size == 0 || self.declared_size == 0 || self.declared_size == requested_size
+    }
+}
+
 struct CacheState {
     entries: HashMap<ProbeCacheKey, CachedProbe>,
+    keyframes: HashMap<ProbeCacheKey, CachedKeyframes>,
     clock_seq: u64,
 }
 
@@ -104,6 +118,7 @@ impl ProbeCache {
             ttl,
             state: Mutex::new(CacheState {
                 entries: HashMap::new(),
+                keyframes: HashMap::new(),
                 clock_seq: 0,
             }),
         }
@@ -122,12 +137,8 @@ impl ProbeCache {
         if self.capacity == 0 || self.ttl.is_zero() || !probe.is_complete_for_transform() {
             return;
         }
-        let effective_ttl = match source_expiry {
-            Some(expiry) => match expiry.duration_since(SystemTime::now()) {
-                Ok(remaining) if !remaining.is_zero() => self.ttl.min(remaining),
-                _ => return,
-            },
-            None => self.ttl,
+        let Some(effective_ttl) = self.effective_ttl(source_expiry) else {
+            return;
         };
         let now = Instant::now();
         let mut state = self.state.lock().await;
@@ -181,9 +192,96 @@ impl ProbeCache {
         Some(Arc::clone(&entry.probe))
     }
 
+    /// Cache parsed container keyframes (including `None` for unindexed sources)
+    /// under `key` with the same bounded LRU + TTL policy.
+    pub(crate) async fn insert_keyframes(
+        &self,
+        key: ProbeCacheKey,
+        keyframes: Option<Vec<f64>>,
+        declared_size: u64,
+        source_expiry: Option<SystemTime>,
+    ) {
+        if self.capacity == 0 || self.ttl.is_zero() {
+            return;
+        }
+        let Some(effective_ttl) = self.effective_ttl(source_expiry) else {
+            return;
+        };
+        let now = Instant::now();
+        let mut state = self.state.lock().await;
+        state.keyframes.retain(|_, entry| entry.expires_at > now);
+        if !state.keyframes.contains_key(&key)
+            && state.keyframes.len() >= self.capacity
+            && let Some(oldest_key) = state
+                .keyframes
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_access)
+                .map(|(k, _)| *k)
+        {
+            state.keyframes.remove(&oldest_key);
+        }
+        state.clock_seq = state.clock_seq.saturating_add(1);
+        let seq = state.clock_seq;
+        state.keyframes.insert(
+            key,
+            CachedKeyframes {
+                keyframes: keyframes.map(Arc::<[f64]>::from),
+                declared_size,
+                expires_at: now + effective_ttl,
+                last_access: seq,
+            },
+        );
+    }
+
+    /// Return cached container keyframes (`Some(Some(kfs))` or `Some(None)`) when
+    /// present, unexpired, and size-consistent; returns `None` on cache miss.
+    pub(crate) async fn get_keyframes(
+        &self,
+        key: &ProbeCacheKey,
+        requested_size: u64,
+    ) -> Option<Option<Arc<[f64]>>> {
+        let now = Instant::now();
+        let mut state = self.state.lock().await;
+        let expired = state
+            .keyframes
+            .get(key)
+            .is_some_and(|entry| entry.expires_at <= now);
+        if expired {
+            state.keyframes.retain(|_, entry| entry.expires_at > now);
+            return None;
+        }
+        let valid = state
+            .keyframes
+            .get(key)
+            .is_some_and(|entry| entry.matches_size(requested_size));
+        if !valid {
+            return None;
+        }
+        state.clock_seq = state.clock_seq.saturating_add(1);
+        let seq = state.clock_seq;
+        let entry = state.keyframes.get_mut(key)?;
+        entry.last_access = seq;
+        Some(entry.keyframes.as_ref().map(Arc::clone))
+    }
+
+    fn effective_ttl(&self, source_expiry: Option<SystemTime>) -> Option<Duration> {
+        match source_expiry {
+            Some(expiry) => match expiry.duration_since(SystemTime::now()) {
+                Ok(remaining) if !remaining.is_zero() => Some(self.ttl.min(remaining)),
+                _ => None,
+            },
+            None => Some(self.ttl),
+        }
+    }
+
     #[cfg(test)]
     async fn len(&self) -> usize {
         self.state.lock().await.entries.len()
+    }
+
+    #[cfg(test)]
+    async fn keyframes_len(&self) -> usize {
+        self.state.lock().await.keyframes.len()
     }
 }
 
@@ -293,5 +391,41 @@ mod tests {
         assert!(cache.get(&key, 10).await.is_some());
         tokio::time::sleep(Duration::from_millis(60)).await;
         assert!(cache.get(&key, 10).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn caches_keyframes_with_size_identity_lru_capacity_and_expiry() {
+        let cache = ProbeCache::with_policy(2, Duration::from_millis(60));
+        let k1 = ProbeCacheKey::compute("http://relay:8080", "/ep1.mkv", &[]);
+        let k2 = ProbeCacheKey::compute("http://relay:8080", "/ep2.mkv", &[]);
+        let k3 = ProbeCacheKey::compute("http://relay:8080", "/ep3.mkv", &[]);
+
+        assert!(cache.get_keyframes(&k1, 4096).await.is_none());
+        cache
+            .insert_keyframes(k1, Some(vec![0.0, 4.2, 8.5]), 4096, None)
+            .await;
+        // Cached `None` (unindexed source) distinguishes hit (`Some(None)`) from miss (`None`).
+        cache.insert_keyframes(k2, None, 2048, None).await;
+
+        assert_eq!(
+            cache.get_keyframes(&k1, 4096).await.flatten().as_deref(),
+            Some(&[0.0, 4.2, 8.5][..])
+        );
+        assert!(cache.get_keyframes(&k1, 0).await.is_some());
+        assert!(cache.get_keyframes(&k1, 9999).await.is_none());
+        assert_eq!(cache.get_keyframes(&k2, 2048).await, Some(None));
+
+        // Touch k1 so k2 is LRU, then insert k3 to evict k2.
+        assert!(cache.get_keyframes(&k1, 4096).await.is_some());
+        cache
+            .insert_keyframes(k3, Some(vec![0.0, 5.0]), 1024, None)
+            .await;
+        assert_eq!(cache.keyframes_len().await, 2);
+        assert!(cache.get_keyframes(&k2, 2048).await.is_none());
+        assert!(cache.get_keyframes(&k1, 4096).await.is_some());
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(cache.get_keyframes(&k1, 4096).await.is_none());
+        assert_eq!(cache.keyframes_len().await, 0);
     }
 }

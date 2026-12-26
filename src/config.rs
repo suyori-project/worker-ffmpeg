@@ -15,7 +15,7 @@ pub const DEFAULT_MAX_CONCURRENT_SESSIONS: u32 = 4;
 /// Default VA-API device on Linux.
 pub const DEFAULT_VAAPI_DEVICE: &str = "/dev/dri/renderD128";
 /// Target HLS segment duration in seconds.
-pub const DEFAULT_HLS_SEGMENT_SECS: u32 = 6;
+pub const DEFAULT_HLS_SEGMENT_SECS: u32 = 4;
 /// Default idle timeout before an inactive session is reaped (5 minutes).
 pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 300;
 /// Default per-session output scratch budget (8 GiB).
