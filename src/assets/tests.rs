@@ -199,3 +199,158 @@ async fn staged_subtitles_publish_atomically_and_reject_invalid_without_exposing
     assert!(!dir.path().join("track-2.ass.part").exists());
     assert!(!dir.path().join("track-3.vtt.part").exists());
 }
+
+#[tokio::test]
+async fn subtitle_limit_accepts_over_4_mib_and_rejects_over_16_mib() {
+    assert_eq!(MAX_SUBTITLE_BYTES, 16 << 20);
+    let streams = vec![json!({"index": 2, "codec_type": "subtitle", "codec_name": "ass"})];
+    let dir = tempfile::tempdir().unwrap();
+
+    // 5 MiB ASS track (> legacy 4 MiB cliff) must publish cleanly.
+    let extraction = plan_with(streams.clone(), false, default_budget()).unwrap();
+    let (_, pending) = extraction.prepare_subtitles("s-big", "https://example.test", vec![]);
+    let mut five_mib = b"[Script Info]\n[Events]\nFormat: Layer, Start, End, Text\n".to_vec();
+    five_mib.resize(5 << 20, b'a');
+    fs::write(dir.path().join("track-2.ass.part"), &five_mib)
+        .await
+        .unwrap();
+    let published = pending.validate_and_publish(dir.path()).await.unwrap();
+    assert_eq!(published.len(), 1);
+    assert_eq!(
+        fs::metadata(dir.path().join("track-2.ass"))
+            .await
+            .unwrap()
+            .len(),
+        5 << 20
+    );
+
+    // 16 MiB + 1 byte must be rejected with ResourceExhausted.
+    let extraction = plan_with(streams, false, default_budget()).unwrap();
+    let (_, pending) = extraction.prepare_subtitles("s-too-big", "https://example.test", vec![]);
+    let mut oversized = b"[Script Info]\n".to_vec();
+    oversized.resize((MAX_SUBTITLE_BYTES as usize) + 1, b'x');
+    fs::write(dir.path().join("track-2.ass.part"), &oversized)
+        .await
+        .unwrap();
+    let err = pending.validate_and_publish(dir.path()).await.unwrap_err();
+    assert_eq!(err.code, ErrorCode::ResourceExhausted);
+    assert!(!dir.path().join("track-2.ass.part").exists());
+}
+
+#[test]
+fn progressive_snapshot_parser_enforces_complete_lines_and_headers() {
+    // Styles Format line before [Events] is not ready yet.
+    let styles_only =
+        b"[Script Info]\n[V4+ Styles]\nFormat: Name, Fontname\nStyle: Default,Arial\n";
+    assert!(extract_progressive_snapshot(styles_only, "ass").is_none());
+
+    // [Events] + Format without trailing newline is not ready yet.
+    let no_nl = b"[Script Info]\n[Events]\nFormat: Layer, Start, End, Text";
+    assert!(extract_progressive_snapshot(no_nl, "ass").is_none());
+
+    // Ready once [Events] + Format:\n is present; partial Dialogue line is truncated.
+    let with_partial = b"[Script Info]\r\n[Events]\r\nFormat: Layer, Start, End, Text\r\nDialogue: 0,0:00:10.00,0:00:12.00,Default,,0,0,0,,Hi\r\nDialogue: 0,0:00:14";
+    let snap = extract_progressive_snapshot(with_partial, "ass").unwrap();
+    assert_eq!(
+        snap,
+        b"[Script Info]\r\n[Events]\r\nFormat: Layer, Start, End, Text\r\nDialogue: 0,0:00:10.00,0:00:12.00,Default,,0,0,0,,Hi\r\n"
+    );
+
+    // UTF-8 BOM + Dialogue without Format still becomes ready.
+    let bom_dialogue =
+        b"\xef\xbb\xbf[Script Info]\n[Events]\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Ok\n";
+    assert_eq!(
+        extract_progressive_snapshot(bom_dialogue, "ssa").unwrap(),
+        bom_dialogue
+    );
+
+    // WebVTT requires WEBVTT header plus a blank-line terminator.
+    assert!(extract_progressive_snapshot(b"WEBVTT\n", "vtt").is_none());
+    assert!(extract_progressive_snapshot(b"NOTVTT\n\n", "vtt").is_none());
+    let partial_vtt = b"WEBVTT\n\n00:00.000 --> 00:01.000\nFirst\n\n00:02.000 --> 00:03.000\nHalf";
+    assert_eq!(
+        extract_progressive_snapshot(partial_vtt, "vtt").unwrap(),
+        b"WEBVTT\n\n00:00.000 --> 00:01.000\nFirst\n\n"
+    );
+}
+
+#[tokio::test]
+async fn two_pass_merge_deduplicates_overlap_and_publishes_atomically() {
+    let pass2_ass = concat!(
+        "[Script Info]\nTitle: Episode\n\n[Events]\n",
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n",
+        "Dialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,Intro\n",
+        "Dialogue: 0,0:00:10.00,0:00:12.00,Default,,0,0,0,,Overlap A\n",
+        "Dialogue: 0,0:00:18.00,0:00:20.00,Default,,0,0,0,,Overlap B\n",
+    );
+    let pass1_ass = concat!(
+        "[Script Info]\nTitle: Episode\n\n[Events]\n",
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n",
+        "Dialogue: 0,0:00:10.00,0:00:12.00,Default,,0,0,0,,Overlap A\n",
+        "Dialogue: 0,0:00:18.00,0:00:20.00,Default,,0,0,0,,Overlap B\n",
+        "Dialogue: 0,0:00:26.00,0:00:28.00,Default,,0,0,0,,Finale\n",
+    );
+    let merged_ass = String::from_utf8(merge_subtitle_passes(
+        "ass",
+        pass2_ass.as_bytes(),
+        pass1_ass.as_bytes(),
+    ))
+    .unwrap();
+    assert_eq!(merged_ass.matches("Intro").count(), 1);
+    assert_eq!(merged_ass.matches("Overlap A").count(), 1);
+    assert_eq!(merged_ass.matches("Overlap B").count(), 1);
+    assert_eq!(merged_ass.matches("Finale").count(), 1);
+    assert!(merged_ass.find("Intro").unwrap() < merged_ass.find("Overlap A").unwrap());
+    assert!(merged_ass.find("Overlap B").unwrap() < merged_ass.find("Finale").unwrap());
+
+    // Falls back to Pass 1 header if Pass 2 has no [Events] section.
+    let merged_fallback =
+        String::from_utf8(merge_subtitle_passes("ass", b"", pass1_ass.as_bytes())).unwrap();
+    assert!(merged_fallback.contains("[Events]"));
+    assert!(merged_fallback.contains("Finale"));
+
+    let pass2_vtt = "WEBVTT\n\n00:00.000 --> 00:02.000\nIntro\n\n00:10.000 --> 00:12.000\nMid\n";
+    let pass1_vtt = "WEBVTT\n\n00:10.000 --> 00:12.000\nMid\n\n00:24.000 --> 00:26.000\nEnd\n";
+    let merged_vtt = String::from_utf8(merge_subtitle_passes(
+        "vtt",
+        pass2_vtt.as_bytes(),
+        pass1_vtt.as_bytes(),
+    ))
+    .unwrap();
+    assert!(merged_vtt.starts_with("WEBVTT\n"));
+    assert_eq!(merged_vtt.matches("Intro").count(), 1);
+    assert_eq!(merged_vtt.matches("Mid").count(), 1);
+    assert_eq!(merged_vtt.matches("End").count(), 1);
+
+    // End-to-end atomic merge_validate_and_publish cleans up .part, .backfill, .merged.
+    let streams = vec![
+        json!({"index": 2, "codec_type": "subtitle", "codec_name": "ass"}),
+        json!({"index": 3, "codec_type": "subtitle", "codec_name": "webvtt"}),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let extraction = plan_with(streams, false, default_budget()).unwrap();
+    let (_, pending) = extraction.prepare_subtitles("s-merge", "https://example.test", vec![]);
+    fs::write(dir.path().join("track-2.ass.part"), pass1_ass)
+        .await
+        .unwrap();
+    fs::write(dir.path().join("track-2.ass.backfill"), pass2_ass)
+        .await
+        .unwrap();
+    fs::write(dir.path().join("track-3.vtt.part"), pass1_vtt)
+        .await
+        .unwrap();
+    fs::write(dir.path().join("track-3.vtt.backfill"), pass2_vtt)
+        .await
+        .unwrap();
+    let files = pending
+        .merge_validate_and_publish(dir.path())
+        .await
+        .unwrap();
+    assert_eq!(files.len(), 2);
+    assert!(dir.path().join("track-2.ass").exists());
+    assert!(dir.path().join("track-3.vtt").exists());
+    for suffix in [".part", ".backfill", ".merged"] {
+        assert!(!dir.path().join(format!("track-2.ass{suffix}")).exists());
+        assert!(!dir.path().join(format!("track-3.vtt{suffix}")).exists());
+    }
+}

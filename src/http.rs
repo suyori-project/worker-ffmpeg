@@ -1,5 +1,6 @@
 //! Only a signed, live session can reach a known output file.
 mod progressive;
+mod subtitles;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -31,6 +32,8 @@ use crate::{
     trickplay::{Preview, PreviewState},
 };
 
+use subtitles::{HEADER_SUBTITLE_COMPLETE, HEADER_SUBTITLE_PROGRESSIVE};
+
 type Signature = Hmac<Sha256>;
 
 /// Upper bound on waiting for progressive media bytes, HLS segments, subtitles,
@@ -39,7 +42,7 @@ pub(crate) const PROGRESSIVE_WAIT_LIMIT: Duration = Duration::from_secs(8);
 pub(crate) const RETRY_AFTER_SECS: &str = "1";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WaitOutcome {
+pub(super) enum WaitOutcome {
     Ready(OutputState),
     StillWriting,
     Ended,
@@ -125,8 +128,14 @@ impl WorkerFfmpegPlugin {
                 CorsLayer::new()
                     .allow_origin(Any)
                     .allow_methods([Method::GET, Method::HEAD])
-                    .allow_headers([RANGE, IF_RANGE])
-                    .expose_headers([ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, RETRY_AFTER]),
+                    .allow_headers([RANGE, IF_RANGE, HEADER_SUBTITLE_PROGRESSIVE])
+                    .expose_headers([
+                        ACCEPT_RANGES,
+                        CONTENT_LENGTH,
+                        CONTENT_RANGE,
+                        RETRY_AFTER,
+                        HEADER_SUBTITLE_COMPLETE,
+                    ]),
             )
             .with_state(self.clone())
     }
@@ -153,14 +162,8 @@ async fn serve_asset(
             PreviewState::Pending => Ok(retry_later()),
             PreviewState::Failed => Err(StatusCode::NOT_FOUND),
         },
-        AssetKind::PendingSubtitle(mut state) => {
-            match wait_for_completion_within(&mut state, expires, PROGRESSIVE_WAIT_LIMIT).await {
-                WaitOutcome::Ready(OutputState::Complete) => {
-                    serve_static(path, mime, expires, request).await
-                }
-                WaitOutcome::Ready(_) | WaitOutcome::Ended => Err(StatusCode::NOT_FOUND),
-                WaitOutcome::StillWriting => Ok(retry_later()),
-            }
+        AssetKind::PendingSubtitle(state) => {
+            subtitles::serve_pending_subtitle(path, mime, expires, state, request).await
         }
         AssetKind::ProgressiveStream(state) => {
             let current = *state.borrow();
@@ -218,7 +221,7 @@ pub(super) async fn serve_static(
     Ok(response)
 }
 
-async fn wait_for_completion_within(
+pub(super) async fn wait_for_completion_within(
     state: &mut watch::Receiver<OutputState>,
     expires: Instant,
     wait_limit: Duration,
@@ -255,5 +258,7 @@ pub(super) fn apply_headers(headers: &mut HeaderMap, mime: &'static str) {
     headers.insert(REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
 }
 
+#[cfg(test)]
+mod subtitle_tests;
 #[cfg(test)]
 mod tests;

@@ -12,11 +12,13 @@ use tokio::sync::OwnedSemaphorePermit;
 
 use crate::{
     FfmpegInvocation, OutputFormat, TransformPlan, WorkerFfmpegPlugin,
-    assets::Extraction,
-    command::{session_args, should_decouple_subtitles, subtitle_args},
+    assets::{Extraction, RESUME_SUBTITLE_THRESHOLD_SECS},
+    command::{
+        session_args, should_decouple_subtitles, subtitle_backfill_args, subtitle_pass1_args,
+    },
     plan::is_hdr_profile,
     probe::Probe,
-    process::{ManagedProcess, Running},
+    process::{ManagedProcess, Running, SubtitleBackfill},
     source::Relay,
     trickplay::{Preview, Video},
 };
@@ -59,8 +61,20 @@ impl WorkerFfmpegPlugin {
         let args = session_args(&spec, &extraction, Some(&media.video_codec));
         let child = spawn_ffmpeg(&cfg.ffmpeg_bin, &args, "ffmpeg")?;
         let mut process = Running::new(child, relay.clone());
+        let subtitle_backfill = (decouple_subtitles
+            && start_position_seconds > RESUME_SUBTITLE_THRESHOLD_SECS)
+            .then(|| SubtitleBackfill {
+                ffmpeg_bin: cfg.ffmpeg_bin.clone(),
+                args: subtitle_backfill_args(
+                    relay.port,
+                    dir.path(),
+                    &extraction,
+                    start_position_seconds,
+                ),
+            });
         let mut subtitle_process = if decouple_subtitles {
-            let sub_args = subtitle_args(relay.port, dir.path(), &extraction);
+            let sub_args =
+                subtitle_pass1_args(relay.port, dir.path(), &extraction, start_position_seconds);
             match spawn_ffmpeg(&cfg.ffmpeg_bin, &sub_args, "ffmpeg subtitle") {
                 Ok(sub_child) => Some(Running::new(sub_child, relay.clone())),
                 Err(err) => {
@@ -173,6 +187,7 @@ impl WorkerFfmpegPlugin {
                     max_output_bytes,
                     sub_tx,
                     sub_pending,
+                    subtitle_backfill,
                     stop_rx,
                 )
             }));

@@ -13,12 +13,12 @@ use uuid::Uuid;
 
 use crate::{
     OutputFormat, TransformPlan, WorkerFfmpegPlugin,
-    assets::{Extraction, Files},
-    command::{should_decouple_subtitles, subtitle_args},
+    assets::{Extraction, Files, RESUME_SUBTITLE_THRESHOLD_SECS},
+    command::{should_decouple_subtitles, subtitle_backfill_args, subtitle_pass1_args},
     hls::{HLS_TARGET_SEGMENT_SECS, HlsLaunchParams, HlsSession, VodPlaylist, keyframes},
     plan::is_hdr_profile,
     probe::Probe,
-    process::{ManagedProcess, Running},
+    process::{ManagedProcess, Running, SubtitleBackfill},
     progressive::{OutputState, ReadyProbe},
     source::Relay,
     trickplay::{Preview, Video},
@@ -67,8 +67,20 @@ impl WorkerFfmpegPlugin {
             max_channels: client.max_audio_channels,
         };
         let decouple_subtitles = should_decouple_subtitles(plan.planned_mode, &extraction);
+        let subtitle_backfill = (decouple_subtitles
+            && start_position_seconds > RESUME_SUBTITLE_THRESHOLD_SECS)
+            .then(|| SubtitleBackfill {
+                ffmpeg_bin: cfg.ffmpeg_bin.clone(),
+                args: subtitle_backfill_args(
+                    relay.port,
+                    dir.path(),
+                    &extraction,
+                    start_position_seconds,
+                ),
+            });
         let mut subtitle_process = if decouple_subtitles {
-            let args = subtitle_args(relay.port, dir.path(), &extraction);
+            let args =
+                subtitle_pass1_args(relay.port, dir.path(), &extraction, start_position_seconds);
             Some(Running::new(
                 spawn_ffmpeg(&cfg.ffmpeg_bin, &args, "ffmpeg subtitle")?,
                 relay.clone(),
@@ -212,6 +224,7 @@ impl WorkerFfmpegPlugin {
                     max_output_bytes,
                     sub_tx,
                     sub_pending,
+                    subtitle_backfill,
                     stop_rx,
                 )
             }));
