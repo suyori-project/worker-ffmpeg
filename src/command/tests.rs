@@ -170,7 +170,7 @@ fn hls_runner_args_preserve_timestamps_hevc_tag_and_exact_segment_boundaries() {
             start_position_seconds: 0.0,
             seek_target_seconds: 0.0,
             start_number: 0,
-            relative_split_times: &[7.5, 14.0],
+            split_times: &[7.5, 14.0],
             init_filename: "init.mp4",
             playlist_filename: "gen_0.m3u8",
             output_dir: dir,
@@ -212,7 +212,7 @@ fn hls_runner_args_preserve_timestamps_hevc_tag_and_exact_segment_boundaries() {
             start_position_seconds: 60.0,
             seek_target_seconds: 60.5,
             start_number: 10,
-            relative_split_times: &[6.5, 13.0],
+            split_times: &[6.5, 13.0],
             init_filename: "init_gen_1.mp4",
             playlist_filename: "gen_1.m3u8",
             output_dir: dir,
@@ -253,7 +253,7 @@ fn hls_runner_args_preserve_timestamps_hevc_tag_and_exact_segment_boundaries() {
         ]
     }));
 
-    // Final single segment: empty relative_split_times emits -segment_time 86400 and NO -segment_times.
+    // Final single segment: empty split_times emits -segment_time 86400 and NO -segment_times.
     let final_seg_args = hls_runner_args(
         &HlsRunnerInvocation {
             input_port: 5555,
@@ -268,7 +268,7 @@ fn hls_runner_args_preserve_timestamps_hevc_tag_and_exact_segment_boundaries() {
             start_position_seconds: 84.0,
             seek_target_seconds: 84.5,
             start_number: 14,
-            relative_split_times: &[],
+            split_times: &[],
             init_filename: "init_gen_2.mp4",
             playlist_filename: "gen_2.m3u8",
             output_dir: dir,
@@ -297,7 +297,7 @@ fn hls_runner_args_preserve_timestamps_hevc_tag_and_exact_segment_boundaries() {
             start_position_seconds: 60.0,
             seek_target_seconds: 60.5,
             start_number: 10,
-            relative_split_times: &[6.0, 12.0],
+            split_times: &[6.0, 12.0],
             init_filename: "init_gen_2.mp4",
             playlist_filename: "gen_2.m3u8",
             output_dir: dir,

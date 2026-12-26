@@ -58,6 +58,7 @@ struct Inner {
     preview_slots: Arc<Semaphore>,
     probes: Semaphore,
     tools_cache: OnceCell<bool>,
+    ffmpeg_major_cache: OnceCell<Option<u32>>,
     encoders_cache: OnceCell<Vec<HardwareAccelKind>>,
     probe_cache: probe_cache::ProbeCache,
     metrics: metrics::Metrics,
@@ -83,6 +84,7 @@ impl WorkerFfmpegPlugin {
             inner: Arc::new(Inner {
                 probes: Semaphore::new(cap),
                 tools_cache: OnceCell::new(),
+                ffmpeg_major_cache: OnceCell::new(),
                 encoders_cache: OnceCell::new(),
                 probe_cache: probe_cache::ProbeCache::default(),
                 metrics: metrics::Metrics::default(),
@@ -109,6 +111,25 @@ impl WorkerFfmpegPlugin {
             .tools_cache
             .get_or_init(|| async { lifecycle::tools_available(&self.inner.config).await })
             .await
+    }
+
+    /// Cached major version parsed from `ffmpeg -version` for this plugin instance.
+    pub(crate) async fn ffmpeg_major_version(&self) -> Option<u32> {
+        *self
+            .inner
+            .ffmpeg_major_cache
+            .get_or_init(|| async {
+                lifecycle::detect_ffmpeg_major_version(&self.inner.config).await
+            })
+            .await
+    }
+
+    /// FFmpeg < 6.0 evaluates `-f segment -segment_times` against absolute
+    /// output packet PTS instead of offsetting by the reference stream's first PTS.
+    pub(crate) async fn use_absolute_segment_times(&self) -> bool {
+        self.ffmpeg_major_version()
+            .await
+            .is_some_and(|major| major < 6)
     }
 
     /// Cached probe of usable configured hardware/software H.264 encoders.

@@ -53,6 +53,7 @@ pub(crate) struct HlsLaunchParams {
     pub scale_height: Option<u32>,
     pub tone_map: bool,
     pub max_channels: u32,
+    pub use_absolute_segment_times: bool,
 }
 
 pub(crate) struct HlsRuntimeState {
@@ -169,12 +170,13 @@ impl HlsSession {
         } else {
             None
         };
+        let last_playlist_idx = playlist.segment_count().saturating_sub(1);
         if !still_running
-            && warm_idx < playlist.segment_count().saturating_sub(1)
-            && initial_ready.contains(&warm_idx)
-            && reject_if_truncated(&dir, warm_idx, &playlist, init_video.as_ref()).await
+            && let Some(highest) = initial_ready.iter().copied().max()
+            && highest < last_playlist_idx
+            && reject_if_truncated(&dir, highest, &playlist, init_video.as_ref()).await
         {
-            initial_ready.remove(&warm_idx);
+            initial_ready.remove(&highest);
         }
         if !init_ok || !initial_ready.contains(&warm_idx) {
             if still_running {
@@ -459,7 +461,11 @@ fn build_runner_args(
 ) -> Vec<String> {
     let seg_start = playlist.segment_start(start_idx).unwrap_or(0.0);
     let seek_target = playlist.segment_seek_target(start_idx);
-    let splits = playlist.relative_split_times(start_idx);
+    let splits = if start_idx > 0 && params.use_absolute_segment_times {
+        playlist.absolute_split_times(start_idx)
+    } else {
+        playlist.relative_split_times(start_idx)
+    };
     hls_runner_args(
         &HlsRunnerInvocation {
             input_port,
@@ -474,7 +480,7 @@ fn build_runner_args(
             start_position_seconds: seg_start,
             seek_target_seconds: seek_target,
             start_number: start_idx,
-            relative_split_times: &splits,
+            split_times: &splits,
             init_filename,
             playlist_filename,
             output_dir,
@@ -497,4 +503,153 @@ fn spawn_hls_ffmpeg(bin: &str, args: &[String]) -> Result<tokio::process::Child,
                 err.kind()
             ))
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use suyori_contracts::suyori::common::v1::{DeliveryMode, HardwareAccelKind};
+
+    use super::{HlsLaunchParams, VodPlaylist, build_runner_args};
+
+    fn test_params(mode: DeliveryMode, use_absolute_segment_times: bool) -> HlsLaunchParams {
+        HlsLaunchParams {
+            mode,
+            hw_accel: HardwareAccelKind::HARDWARE_ACCEL_KIND_NONE,
+            vaapi_device: "/dev/dri/renderD128".into(),
+            source_video_codec: "h264".into(),
+            max_video_bitrate_kbps: None,
+            scale_height: None,
+            tone_map: false,
+            max_channels: 2,
+            use_absolute_segment_times,
+        }
+    }
+
+    fn extract_flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+        args.windows(2)
+            .find(|w| w[0] == flag)
+            .map(|w| w[1].as_str())
+    }
+
+    #[test]
+    fn build_runner_args_switches_between_absolute_and_relative_segment_times() {
+        let playlist = VodPlaylist::uniform(16.0, 4.0);
+        assert_eq!(playlist.boundaries(), &[0.0, 4.0, 8.0, 12.0, 16.0]);
+        let dir = Path::new("/tmp/hls-split-mode");
+
+        for mode in [
+            DeliveryMode::DELIVERY_MODE_LOSSLESS_REMUX,
+            DeliveryMode::DELIVERY_MODE_AUDIO_TRANSCODE,
+            DeliveryMode::DELIVERY_MODE_VIDEO_TRANSCODE,
+        ] {
+            // start_idx == 0: identical split points regardless of FFmpeg version.
+            let gen0_abs = build_runner_args(
+                &playlist,
+                &test_params(mode, true),
+                5000,
+                0,
+                "init.mp4",
+                "gen_0.m3u8",
+                dir,
+                None,
+            );
+            let gen0_rel = build_runner_args(
+                &playlist,
+                &test_params(mode, false),
+                5000,
+                0,
+                "init.mp4",
+                "gen_0.m3u8",
+                dir,
+                None,
+            );
+            assert_eq!(
+                extract_flag_value(&gen0_abs, "-segment_times"),
+                Some("4.000000,8.000000,12.000000")
+            );
+            assert_eq!(
+                extract_flag_value(&gen0_rel, "-segment_times"),
+                Some("4.000000,8.000000,12.000000")
+            );
+
+            // start_idx == 1: FFmpeg < 6 uses absolute [8.0, 12.0]; FFmpeg >= 6 uses relative [4.0, 8.0].
+            let idx1_abs = build_runner_args(
+                &playlist,
+                &test_params(mode, true),
+                5000,
+                1,
+                "init_gen_1.mp4",
+                "gen_1.m3u8",
+                dir,
+                None,
+            );
+            let idx1_rel = build_runner_args(
+                &playlist,
+                &test_params(mode, false),
+                5000,
+                1,
+                "init_gen_1.mp4",
+                "gen_1.m3u8",
+                dir,
+                None,
+            );
+            assert_eq!(
+                extract_flag_value(&idx1_abs, "-segment_times"),
+                Some("8.000000,12.000000")
+            );
+            assert_eq!(
+                extract_flag_value(&idx1_rel, "-segment_times"),
+                Some("4.000000,8.000000")
+            );
+
+            // start_idx == 2: FFmpeg < 6 uses absolute [12.0]; FFmpeg >= 6 uses relative [4.0].
+            let idx2_abs = build_runner_args(
+                &playlist,
+                &test_params(mode, true),
+                5000,
+                2,
+                "init_gen_2.mp4",
+                "gen_2.m3u8",
+                dir,
+                None,
+            );
+            let idx2_rel = build_runner_args(
+                &playlist,
+                &test_params(mode, false),
+                5000,
+                2,
+                "init_gen_2.mp4",
+                "gen_2.m3u8",
+                dir,
+                None,
+            );
+            assert_eq!(
+                extract_flag_value(&idx2_abs, "-segment_times"),
+                Some("12.000000")
+            );
+            assert_eq!(
+                extract_flag_value(&idx2_rel, "-segment_times"),
+                Some("4.000000")
+            );
+
+            // Final segment (start_idx == 3): no -segment_times, uses -segment_time 86400.
+            let final_abs = build_runner_args(
+                &playlist,
+                &test_params(mode, true),
+                5000,
+                3,
+                "init_gen_3.mp4",
+                "gen_3.m3u8",
+                dir,
+                None,
+            );
+            assert_eq!(extract_flag_value(&final_abs, "-segment_times"), None);
+            assert_eq!(
+                extract_flag_value(&final_abs, "-segment_time"),
+                Some("86400")
+            );
+        }
+    }
 }

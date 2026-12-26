@@ -84,6 +84,7 @@ impl WorkerFfmpegPlugin {
             }
         };
         let warm_idx = playlist.segment_for_position(start_position_seconds);
+        let use_absolute_segment_times = self.use_absolute_segment_times().await;
         let params = HlsLaunchParams {
             mode: plan.planned_mode,
             hw_accel: plan.planned_hw_accel,
@@ -94,6 +95,7 @@ impl WorkerFfmpegPlugin {
                 .then_some(client.max_height),
             tone_map: media.hdr_profile.as_known().is_some_and(is_hdr_profile),
             max_channels: client.max_audio_channels,
+            use_absolute_segment_times,
         };
         let decouple_subtitles = should_decouple_subtitles(plan.planned_mode, &extraction);
         let subtitle_backfill = (decouple_subtitles
