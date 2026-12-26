@@ -1,4 +1,7 @@
 //! Health depends on real executables, a usable encoder and writable storage.
+use std::process::Stdio;
+use std::time::Duration;
+
 use suyori_contracts::buffa_types::google::protobuf::{Struct, value};
 use suyori_contracts::suyori::common::v1::MediaDomain;
 use suyori_contracts::suyori::plugin::v1::{PluginCategory, PluginManifest};
@@ -31,6 +34,52 @@ pub(crate) async fn tools_available(cfg: &WorkerFfmpegConfig) -> bool {
         success(ffprobe.arg("-version"))
     );
     encoder && probe
+}
+
+/// Parse the FFmpeg major release integer from `ffmpeg -version` stdout.
+///
+/// Recognizes release prefixes (`5.1.9-0+deb12u1`, `6.1.1`, `n7.1.1`, `9.0.2`)
+/// and returns `None` for git master snapshots (`N-117412-g...`), date builds,
+/// or silent test shims (which default to modern FFmpeg >= 6.0 behavior).
+pub(crate) fn parse_ffmpeg_major_version(output: &str) -> Option<u32> {
+    let first_line = output.lines().next()?.trim();
+    let rest = first_line.strip_prefix("ffmpeg version ")?;
+    let token = rest.split_whitespace().next()?;
+    let numeric = token.strip_prefix('n').unwrap_or(token);
+    let digits_end = numeric
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(numeric.len());
+    if digits_end == 0 {
+        return None;
+    }
+    let after = &numeric[digits_end..];
+    if !after.is_empty() && !after.starts_with('.') {
+        return None;
+    }
+    numeric[..digits_end].parse::<u32>().ok()
+}
+
+/// Probe `cfg.ffmpeg_bin -version` once per plugin instance to detect whether
+/// FFmpeg requires absolute `-f segment -segment_times` (FFmpeg < 6.0).
+pub(crate) async fn detect_ffmpeg_major_version(cfg: &WorkerFfmpegConfig) -> Option<u32> {
+    let output = tokio::time::timeout(
+        Duration::from_secs(4),
+        Command::new(&cfg.ffmpeg_bin)
+            .arg("-version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_ffmpeg_major_version(&stdout)
 }
 
 impl PluginLifecycle for WorkerFfmpegPlugin {
@@ -158,5 +207,53 @@ impl PluginLifecycle for WorkerFfmpegPlugin {
         }
 
         validation
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_ffmpeg_major_version;
+
+    #[test]
+    fn parses_standard_and_prefixed_ffmpeg_major_versions_and_ignores_git_or_empty() {
+        assert_eq!(
+            parse_ffmpeg_major_version(
+                "ffmpeg version 5.1.9-0+deb12u1 Copyright (c) 2000-2026 the FFmpeg developers\nbuilt with gcc 12"
+            ),
+            Some(5)
+        );
+        assert_eq!(
+            parse_ffmpeg_major_version("ffmpeg version 4.4.4 Copyright (c) 2000-2023"),
+            Some(4)
+        );
+        assert_eq!(
+            parse_ffmpeg_major_version("ffmpeg version 6.1.1 Copyright (c) 2000-2024"),
+            Some(6)
+        );
+        assert_eq!(
+            parse_ffmpeg_major_version("ffmpeg version n7.1.1 Copyright (c) 2000-2025"),
+            Some(7)
+        );
+        assert_eq!(
+            parse_ffmpeg_major_version("ffmpeg version n7.1-12-gabcdef Copyright (c) 2000-2025"),
+            Some(7)
+        );
+        assert_eq!(
+            parse_ffmpeg_major_version("ffmpeg version 8.0 Copyright (c) 2000-2025"),
+            Some(8)
+        );
+        assert_eq!(
+            parse_ffmpeg_major_version("ffmpeg version 9.0.2 Copyright (c) 2000-2026"),
+            Some(9)
+        );
+        assert_eq!(
+            parse_ffmpeg_major_version("ffmpeg version N-117412-gabc123 Copyright (c) 2000-2025"),
+            None
+        );
+        assert_eq!(
+            parse_ffmpeg_major_version("ffmpeg version 2024-01-01-git-abc123 Copyright"),
+            None
+        );
+        assert_eq!(parse_ffmpeg_major_version(""), None);
     }
 }

@@ -927,7 +927,7 @@ if "-version" in sys.argv:
 is_source = any(a.startswith("http://127.0.0.1:") for a in sys.argv[1:])
 if is_source:
     data = {
-        "format": {"format_name": "matroska,webm", "duration": "24.0"},
+        "format": {"format_name": "matroska,webm", "duration": "32.0"},
         "streams": [
             {"index": 0, "codec_type": "video", "codec_name": "h264", "width": 320, "height": 180, "pix_fmt": "yuv420p"},
             {"index": 1, "codec_type": "audio", "codec_name": "aac", "channels": 2},
@@ -1162,5 +1162,246 @@ time.sleep(5)
         .unwrap();
     worker.shutdown().await;
     http_task.abort();
+    origin_task.abort();
+}
+
+#[tokio::test]
+async fn ffmpeg_version_detection_selects_absolute_vs_relative_segment_times_per_plugin() {
+    let temp = tempfile::tempdir().unwrap();
+    let media_dir = temp.path().join("media");
+    std::fs::create_dir_all(&media_dir).unwrap();
+    std::fs::write(
+        media_dir.join("ep.mkv"),
+        vec![0x1a, 0x45, 0xdf, 0xa3, 0, 0, 0, 0],
+    )
+    .unwrap();
+    let (origin, origin_task) = start_file_server(Arc::new(media_dir)).await;
+
+    let ffprobe_shim = temp.path().join("ffprobe-shim");
+    write_exec(
+        &ffprobe_shim,
+        r#"#!/usr/bin/env python3
+import json, sys
+if "-version" in sys.argv:
+    sys.exit(0)
+is_source = any(a.startswith("http://127.0.0.1:") for a in sys.argv[1:])
+if is_source:
+    data = {
+        "format": {"format_name": "matroska,webm", "duration": "32.0"},
+        "streams": [
+            {"index": 0, "codec_type": "video", "codec_name": "h264", "width": 320, "height": 180, "pix_fmt": "yuv420p"},
+            {"index": 1, "codec_type": "audio", "codec_name": "aac", "channels": 2},
+        ],
+    }
+else:
+    data = {
+        "format": {"format_name": "mov,mp4,m4a,3gp,3g2,mj2", "duration": "4.0"},
+        "streams": [
+            {"index": 0, "codec_type": "video", "codec_name": "h264", "width": 320, "height": 180, "pix_fmt": "yuv420p"},
+            {"index": 1, "codec_type": "audio", "codec_name": "aac", "channels": 2},
+        ],
+        "packets": [{"stream_index": 0, "size": "256"}],
+    }
+sys.stdout.write(json.dumps(data))
+"#,
+    );
+
+    let make_ffmpeg_shim = |name: &str, version_line: &str, log_path: &Path| {
+        let shim = temp.path().join(name);
+        write_exec(
+            &shim,
+            &format!(
+                r##"#!/usr/bin/env python3
+import pathlib, struct, sys, time
+args = sys.argv[1:]
+if "-version" in args:
+    sys.stdout.write({version_line:?} + "\n")
+    sys.exit(0)
+if "-f" in args and "null" in args:
+    sys.exit(0)
+
+def box(kind, payload):
+    return struct.pack(">I", 8 + len(payload)) + kind + payload
+
+def build_init(track_id=1, timescale=24000, default_dur=1000):
+    ftyp = box(b"ftyp", b"iso5\x00\x00\x00\x01iso5")
+    tkhd = bytearray(24)
+    tkhd[12:16] = struct.pack(">I", track_id)
+    mdhd = bytearray(20)
+    mdhd[12:16] = struct.pack(">I", timescale)
+    hdlr = bytearray(16)
+    hdlr[8:12] = b"vide"
+    mdia = box(b"mdia", box(b"mdhd", bytes(mdhd)) + box(b"hdlr", bytes(hdlr)))
+    trak = box(b"trak", box(b"tkhd", bytes(tkhd)) + mdia)
+    trex = bytearray(24)
+    trex[4:8] = struct.pack(">I", track_id)
+    trex[12:16] = struct.pack(">I", default_dur)
+    moov = box(b"moov", trak + box(b"mvex", box(b"trex", bytes(trex))))
+    return ftyp + moov
+
+def build_seg(samples=96, dur=1000):
+    mfhd = box(b"mfhd", struct.pack(">II", 0, 1))
+    tfhd = box(b"tfhd", struct.pack(">III", 0x000008, 1, dur))
+    trun = box(b"trun", struct.pack(">II", 0x000100, samples) + struct.pack(f">{{samples}}I", *([dur] * samples)))
+    return box(b"moof", mfhd + box(b"traf", tfhd + trun)) + box(b"mdat", b"v" * 128)
+
+start_num = int(args[args.index("-segment_start_number") + 1])
+seg_times = args[args.index("-segment_times") + 1] if "-segment_times" in args else "NONE"
+with open({log_path:?}, "a", encoding="utf-8") as fh:
+    fh.write(f"start={{start_num}} times={{seg_times}}\n")
+
+out_dir = pathlib.Path(args[-1]).parent
+seg_list = pathlib.Path(args[args.index("-segment_list") + 1])
+init_path = pathlib.Path(args[args.index("-segment_header_filename") + 1])
+init_path.write_bytes(build_init())
+# On final segment (start_num == 7), emit a short 1-frame valid fMP4 and exit immediately
+# to verify start_initial never rejects a legitimate short final segment.
+samples = 1 if start_num == 7 else 96
+(out_dir / f"seg_{{start_num:05d}}.m4s").write_bytes(build_seg(samples))
+seg_list.write_text(f"#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:4.0,\nseg_{{start_num:05d}}.m4s\n")
+if start_num == 7:
+    sys.exit(0)
+time.sleep(5)
+"##
+            ),
+        );
+        shim
+    };
+
+    let log_v5 = temp.path().join("args_v5.log");
+    let log_v6 = temp.path().join("args_v6.log");
+    let shim_v5 = make_ffmpeg_shim(
+        "ffmpeg-v5",
+        "ffmpeg version 5.1.9-0+deb12u1 Copyright (c) 2000-2026 the FFmpeg developers",
+        &log_v5,
+    );
+    let shim_v6 = make_ffmpeg_shim(
+        "ffmpeg-v6",
+        "ffmpeg version 6.1.1 Copyright (c) 2000-2024 the FFmpeg developers",
+        &log_v6,
+    );
+
+    let http = http_client();
+    for (label, shim, log_path, expect_warm, expect_seek, expect_final) in [
+        (
+            "ffmpeg-5.1.9",
+            shim_v5,
+            log_v5,
+            "start=1 times=8.000000,12.000000,16.000000,20.000000,24.000000,28.000000",
+            "start=6 times=28.000000",
+            "start=7 times=NONE",
+        ),
+        (
+            "ffmpeg-6.1.1",
+            shim_v6,
+            log_v6,
+            "start=1 times=4.000000,8.000000,12.000000,16.000000,20.000000,24.000000",
+            "start=6 times=4.000000",
+            "start=7 times=NONE",
+        ),
+    ] {
+        let probe_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let fake_port = probe_listener.local_addr().unwrap().port();
+        drop(probe_listener);
+
+        let worker = WorkerFfmpegPlugin::try_new(WorkerFfmpegConfig {
+            public_base_url: format!("http://127.0.0.1:{fake_port}"),
+            media_relay_origin: origin.clone(),
+            ffprobe_bin: ffprobe_shim.to_string_lossy().into_owned(),
+            ffmpeg_bin: shim.to_string_lossy().into_owned(),
+            work_dir: temp.path().join(format!("work-{label}")),
+            ..Default::default()
+        })
+        .unwrap();
+        let (worker_base, http_task) = start_worker_http(&worker).await;
+        let client = test_client(worker.server().into_router());
+        let rewrite =
+            |url: &str| url.replacen(&format!("http://127.0.0.1:{fake_port}"), &worker_base, 1);
+
+        // Warm-start at 5.0s -> warm_idx = 1 on uniform 24s / 4s grid [0, 4, 8, 12, 16, 20, 24].
+        let started = client
+            .start_transform_session(StartTransformSessionRequest {
+                start_position_seconds: 5.0,
+                source_stream: MessageField::some(MediaStreamDescriptor {
+                    stream_url: format!("{origin}/media/ep.mkv"),
+                    container: "mkv".into(),
+                    video_codec: "h264".into(),
+                    audio_codec: "aac".into(),
+                    width: 320,
+                    height: 180,
+                    supports_byte_range: true,
+                    ..Default::default()
+                }),
+                client: MessageField::some(hls_client(&["h264"], &["aac"])),
+                limits: MessageField::some(permissive_limits()),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_view()
+            .to_owned_message();
+        let base_url = rewrite(&started.playlist_or_stream_url)
+            .trim_end_matches("index.m3u8")
+            .to_owned();
+
+        // Jump beyond WAIT_WINDOW_SEGMENTS (runner_pos 2 + 3 = 5) to non-final seg_00006.m4s.
+        let seg6 = http
+            .get(format!("{base_url}seg_00006.m4s"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(seg6.status(), StatusCode::OK, "{label}: seg_00006");
+
+        client
+            .stop_transform_session(StopTransformSessionRequest {
+                transform_session_id: started.transform_session_id,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        // Also warm-start directly on final segment (29.0s -> warm_idx = 7) with 1-frame exit 0
+        // to verify start_initial does not reject a legitimate short final segment.
+        let final_start = client
+            .start_transform_session(StartTransformSessionRequest {
+                start_position_seconds: 29.0,
+                source_stream: MessageField::some(MediaStreamDescriptor {
+                    stream_url: format!("{origin}/media/ep.mkv"),
+                    container: "mkv".into(),
+                    video_codec: "h264".into(),
+                    audio_codec: "aac".into(),
+                    width: 320,
+                    height: 180,
+                    supports_byte_range: true,
+                    ..Default::default()
+                }),
+                client: MessageField::some(hls_client(&["h264"], &["aac"])),
+                limits: MessageField::some(permissive_limits()),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_view()
+            .to_owned_message();
+        client
+            .stop_transform_session(StopTransformSessionRequest {
+                transform_session_id: final_start.transform_session_id,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let recorded = std::fs::read_to_string(&log_path).unwrap();
+        let lines: Vec<&str> = recorded.lines().collect();
+        assert_eq!(
+            lines,
+            vec![expect_warm, expect_seek, expect_final],
+            "{label}: unexpected split times log:\n{recorded}"
+        );
+
+        worker.shutdown().await;
+        http_task.abort();
+    }
+
     origin_task.abort();
 }

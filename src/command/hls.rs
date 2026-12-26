@@ -21,7 +21,7 @@ pub(crate) struct HlsRunnerInvocation<'a> {
     pub start_position_seconds: f64,
     pub seek_target_seconds: f64,
     pub start_number: usize,
-    pub relative_split_times: &'a [f64],
+    pub split_times: &'a [f64],
     pub init_filename: &'a str,
     pub playlist_filename: &'a str,
     pub output_dir: &'a Path,
@@ -136,11 +136,11 @@ pub(crate) fn hls_runner_args(
         "-segment_start_number".into(),
         spec.start_number.to_string(),
     ]);
-    if spec.relative_split_times.is_empty() {
+    if spec.split_times.is_empty() {
         args.extend(["-segment_time".into(), "86400".into()]);
     } else {
         let joined = spec
-            .relative_split_times
+            .split_times
             .iter()
             .map(|t| format!("{t:.6}"))
             .collect::<Vec<_>>()

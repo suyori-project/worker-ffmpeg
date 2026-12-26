@@ -1,4 +1,5 @@
 """Verify progressive streaming startup, mid-stream decoding, subtitles and teardown."""
+import json
 import subprocess
 import time
 from pathlib import Path
@@ -54,6 +55,16 @@ def fixture(path, run, fonts):
         "-pix_fmt", "yuv420p", "-g", "48", "-keyint_min", "48", "-sc_threshold", "0",
         "-c:a", "aac", "-b:a", "96k", "-c:s", "copy",
         str(path / "vod-seek.mkv"))
+    # 16s H.264 + FLAC MKV with 1s keyframes (`-g 24`) to verify FFmpeg 5.1.9 resume
+    # (`startPositionSeconds > 0`) and on-demand seek never split early at 1 GOP (~1s).
+    run("ffmpeg", "-nostdin", "-v", "error", "-filter_threads", "1",
+        "-f", "lavfi", "-i", "testsrc2=duration=16:size=320x180:rate=24",
+        "-f", "lavfi", "-i", "sine=frequency=440:duration=16",
+        "-map", "0:v:0", "-map", "1:a:0",
+        "-threads", "2", "-c:v", "libx264", "-preset", "ultrafast", "-b:v", "400k",
+        "-pix_fmt", "yuv420p", "-g", "24", "-keyint_min", "24", "-sc_threshold", "0",
+        "-c:a", "flac",
+        str(path / "hls-resume.mkv"))
     # Unthrottled 12s 1280x720 H.264 + ASS + VTT + fonts to prove decoupled subtitle
     # extraction finishes promptly while CPU VIDEO_TRANSCODE is still encoding.
     run("ffmpeg", "-nostdin", "-v", "error", "-filter_threads", "1",
@@ -464,7 +475,59 @@ def check_retryable_503_and_recovery(stack, dest, engine, fetch):
     print("PASS retryable 503 + Retry-After: 1 at ~8s for seek ranges and pending ASS subtitle")
 
 
+def _verify_hls_segment_duration(dest, name, init_bytes, seg_bytes, expected_start, min_dur=3.4, max_dur=4.6):
+    """Concatenate init.mp4 + seg.m4s and verify exact start PTS, full ~4s duration, and advancing decode."""
+    out = dest / name
+    out.write_bytes(init_bytes + seg_bytes)
+    raw = subprocess.check_output([
+        "ffprobe", "-v", "error", "-select_streams", "v:0",
+        "-show_entries", "packet=pts_time,duration_time", "-of", "json", str(out),
+    ], text=True)
+    packets = json.loads(raw)["packets"]
+    pts = [float(p["pts_time"]) for p in packets if p.get("pts_time") not in (None, "N/A")]
+    durs = [float(p["duration_time"]) for p in packets if p.get("duration_time") not in (None, "N/A")]
+    assert len(pts) >= 72, f"{name}: expected full ~4s segment (>=72 frames), got {len(pts)}"
+    start_ts = min(pts)
+    total_dur = sum(durs) if len(durs) == len(pts) else (max(pts) - min(pts))
+    assert abs(start_ts - expected_start) <= 0.5, (
+        f"{name}: expected start_ts near {expected_start:.2f}s, got {start_ts:.3f}s"
+    )
+    assert min_dur <= total_dur <= max_dur, (
+        f"{name}: expected duration in [{min_dur}, {max_dur}]s, got {total_dur:.3f}s ({len(pts)} frames)"
+    )
+    decode_at(out, 0, min_hashes=5)
+
+
+def check_hls_resume_and_seek_segment_integrity(stack, dest, fetch):
+    """Prove mid-stream resume and on-demand seeks emit full ~4s segments on FFmpeg 5.1.9."""
+    cases = [
+        ("audio-resume-idx1", "hls-resume.mkv", 1080, 5.0, "DELIVERY_MODE_AUDIO_TRANSCODE", [1, 2, 3]),
+        ("audio-resume-idx2", "hls-resume.mkv", 1080, 9.5, "DELIVERY_MODE_AUDIO_TRANSCODE", [2, 3]),
+        ("remux-resume-idx1", "vod-seek.mkv", 1080, 5.0, "DELIVERY_MODE_LOSSLESS_REMUX", [1, 2, 3, 15, 16]),
+        ("remux-resume-idx2", "vod-seek.mkv", 1080, 9.5, "DELIVERY_MODE_LOSSLESS_REMUX", [2, 3]),
+        ("video-resume-idx1", "hls-resume.mkv", 120, 5.0, "DELIVERY_MODE_VIDEO_TRANSCODE", [1, 2, 3]),
+        ("video-resume-idx2", "hls-resume.mkv", 120, 9.5, "DELIVERY_MODE_VIDEO_TRANSCODE", [2, 3]),
+    ]
+    for label, filename, height, offset, expected_mode, indices in cases:
+        result = stack.start(filename, container="hls", height=height, offset=offset)
+        assert result["activeMode"] == expected_mode, (label, result["activeMode"])
+        url = result["playlistOrStreamUrl"]
+        _, m3u8 = fetch(url)
+        assert b"#EXT-X-PLAYLIST-TYPE:VOD" in m3u8 and b"#EXT-X-ENDLIST" in m3u8
+        init_bytes = fetch(urljoin(url, "init.mp4"))[1]
+        for idx in indices:
+            seg_name = f"seg_{idx:05d}.m4s"
+            seg_headers, seg_bytes = _fetch_segment(fetch, urljoin(url, seg_name))
+            assert seg_headers["Content-Type"] == "video/iso.segment"
+            _verify_hls_segment_duration(
+                dest, f"{label}-{seg_name}.mp4", init_bytes, seg_bytes, idx * 4.0
+            )
+        stack.stop(result)
+    print("PASS dynamic VOD HLS resume (offset=5.0s, 9.5s) and seek segment integrity across remux/audio/video transcode")
+
+
 def check(stack, dest, engine, fetch, fonts):
     check_progressive_mp4(stack, dest, fetch, fonts)
     check_progressive_hls_fmp4(stack, dest, fetch)
     check_progressive_video_transcode_and_teardown(stack, dest, engine, fetch, fonts)
+    check_hls_resume_and_seek_segment_integrity(stack, dest, fetch)

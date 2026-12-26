@@ -136,10 +136,10 @@ impl VodPlaylist {
     }
 
     /// Internal segment split offsets relative to `boundaries[start_idx]` for
-    /// `-f segment -segment_times`. Empty when starting on the final segment.
+    /// FFmpeg >= 6.0 `-f segment -segment_times`. Empty when starting on the final segment.
     pub(crate) fn relative_split_times(&self, start_idx: usize) -> Vec<f64> {
         let count = self.segment_count();
-        if start_idx + 1 >= count {
+        if start_idx.saturating_add(1) >= count {
             return Vec::new();
         }
         let origin = self.boundaries[start_idx];
@@ -147,6 +147,18 @@ impl VodPlaylist {
             .iter()
             .map(|&b| (b - origin).max(0.0))
             .collect()
+    }
+
+    /// Absolute internal segment split timestamps (`boundaries[start_idx + 1..count]`)
+    /// for FFmpeg < 6.0 `-f segment -segment_times`, which compares split points
+    /// directly against packet PTS without subtracting the reference stream's first PTS.
+    /// Empty when starting on the final segment.
+    pub(crate) fn absolute_split_times(&self, start_idx: usize) -> Vec<f64> {
+        let count = self.segment_count();
+        if start_idx.saturating_add(1) >= count {
+            return Vec::new();
+        }
+        self.boundaries[start_idx + 1..count].to_vec()
     }
 
     pub(crate) fn segment_for_position(&self, pos_secs: f64) -> usize {
@@ -250,7 +262,22 @@ mod tests {
             playlist.relative_split_times(0),
             vec![5.0, 10.0, 14.0, 19.5, 24.0]
         );
+        assert_eq!(playlist.relative_split_times(1), vec![5.0, 9.0, 14.5, 19.0]);
         assert_eq!(playlist.relative_split_times(2), vec![4.0, 9.5, 14.0]);
         assert!(playlist.relative_split_times(5).is_empty());
+        assert!(playlist.relative_split_times(usize::MAX).is_empty());
+
+        // absolute_split_times: absolute boundaries[start_idx + 1..count]; equals relative at idx 0, empty for final.
+        assert_eq!(
+            playlist.absolute_split_times(0),
+            vec![5.0, 10.0, 14.0, 19.5, 24.0]
+        );
+        assert_eq!(
+            playlist.absolute_split_times(1),
+            vec![10.0, 14.0, 19.5, 24.0]
+        );
+        assert_eq!(playlist.absolute_split_times(2), vec![14.0, 19.5, 24.0]);
+        assert!(playlist.absolute_split_times(5).is_empty());
+        assert!(playlist.absolute_split_times(usize::MAX).is_empty());
     }
 }
