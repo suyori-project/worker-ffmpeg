@@ -15,7 +15,10 @@ use crate::{
     OutputFormat, TransformPlan, WorkerFfmpegPlugin,
     assets::{Extraction, Files, RESUME_SUBTITLE_THRESHOLD_SECS},
     command::{should_decouple_subtitles, subtitle_backfill_args, subtitle_pass1_args},
-    hls::{HLS_TARGET_SEGMENT_SECS, HlsLaunchParams, HlsSession, VodPlaylist, keyframes},
+    hls::{
+        HLS_TARGET_SEGMENT_SECS, HlsLaunchParams, HlsSession, VodPlaylist, estimate_hls_bandwidth,
+        keyframes, plan_hls_audio_tracks,
+    },
     plan::is_hdr_profile,
     probe::Probe,
     probe_cache::ProbeCacheKey,
@@ -109,8 +112,20 @@ impl WorkerFfmpegPlugin {
                     start_position_seconds,
                 ),
             });
+        let audio_tracks = plan_hls_audio_tracks(&input, plan.planned_mode, &media, &client);
+        let multi_audio = audio_tracks.len() >= 2;
+        let bandwidth = estimate_hls_bandwidth(
+            plan.planned_mode,
+            limits.max_video_bitrate_kbps,
+            input.bitrate_bps(),
+            media.height,
+        );
         let (hls_session, warm_seg_path) = HlsSession::start_initial(
             playlist,
+            audio_tracks,
+            media.width,
+            media.height,
+            bandwidth,
             warm_idx,
             dir.path().to_owned(),
             cfg.ffmpeg_bin.clone(),
@@ -123,10 +138,15 @@ impl WorkerFfmpegPlugin {
         )
         .await?;
 
+        let init_filename = if multi_audio {
+            "init_v.mp4"
+        } else {
+            "init.mp4"
+        };
         let produced = match Probe::output_ready(
             cfg,
             &ReadyProbe::Concat {
-                first: dir.path().join("init.mp4"),
+                first: dir.path().join(init_filename),
                 second: warm_seg_path,
                 format: "mp4",
             },
@@ -139,8 +159,16 @@ impl WorkerFfmpegPlugin {
                 return Err(err);
             }
         };
-        let mut output = match startup::verify_output(
+        let expected_audio_codec = multi_audio.then(|| {
+            if plan.planned_mode == DeliveryMode::DELIVERY_MODE_LOSSLESS_REMUX {
+                media.audio_codec.as_str()
+            } else {
+                "aac"
+            }
+        });
+        let mut output = match startup::verify_output_with_audio(
             &produced,
+            expected_audio_codec,
             plan.planned_mode,
             &media,
             probed_source_hdr,
@@ -153,6 +181,7 @@ impl WorkerFfmpegPlugin {
                 return Err(err);
             }
         };
+        hls_session.set_master_resolution(output.width, output.height);
 
         let id = Uuid::now_v7().to_string();
         let base = self.session_url(&id)?;

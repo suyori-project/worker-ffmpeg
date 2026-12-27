@@ -3,13 +3,15 @@ use std::path::Path;
 
 use suyori_contracts::suyori::common::v1::{DeliveryMode, DeliveryMode::*, HardwareAccelKind};
 
-use crate::{DEFAULT_HLS_SEGMENT_SECS, plan::normalize_codec_name};
+use crate::{DEFAULT_HLS_SEGMENT_SECS, hls::HlsStreamKind, plan::normalize_codec_name};
 
 use super::{encoder, input_args};
 
 /// Parameters for spawning a single generation of a dynamic VOD HLS runner.
 pub(crate) struct HlsRunnerInvocation<'a> {
     pub input_port: u16,
+    pub stream_kind: HlsStreamKind,
+    pub source_audio_ordinal: usize,
     pub mode: DeliveryMode,
     pub hw_accel: HardwareAccelKind,
     pub vaapi_device: &'a str,
@@ -41,14 +43,79 @@ pub(crate) fn hls_runner_args(
         "-filter_threads".into(),
         "2".into(),
     ];
-    let video = spec.mode == DELIVERY_MODE_VIDEO_TRANSCODE;
+
+    match spec.stream_kind {
+        HlsStreamKind::Audio(_) => append_audio_only_args(&mut args, spec),
+        HlsStreamKind::Muxed | HlsStreamKind::Video => {
+            append_video_or_muxed_args(&mut args, spec, fonts);
+        }
+    }
+
+    append_segment_muxer_args(&mut args, spec);
+    args
+}
+
+fn append_audio_only_args(args: &mut Vec<String>, spec: &HlsRunnerInvocation<'_>) {
+    let copy_audio = spec.mode == DELIVERY_MODE_LOSSLESS_REMUX;
+    let seeking = spec.start_number > 0 && spec.start_position_seconds > 0.0;
+
+    if seeking {
+        if copy_audio {
+            let pre_seek = (spec.start_position_seconds - 0.1).max(0.0);
+            args.extend(["-ss".into(), format!("{pre_seek:.6}")]);
+        } else {
+            args.extend(["-ss".into(), format!("{:.6}", spec.start_position_seconds)]);
+        }
+    }
+
+    args.extend(input_args(spec.input_port));
+    args.push("-copyts".into());
+    args.extend(["-avoid_negative_ts".into(), "disabled".into()]);
+    args.extend([
+        "-map".into(),
+        format!("0:a:{}", spec.source_audio_ordinal),
+        "-vn".into(),
+        "-sn".into(),
+        "-dn".into(),
+    ]);
+
+    if copy_audio {
+        if seeking {
+            args.extend([
+                "-ss".into(),
+                format!("{:.6}", spec.start_position_seconds),
+                "-output_ts_offset".into(),
+                format!("{:.6}", spec.start_position_seconds),
+            ]);
+        }
+        args.extend(["-c:a".into(), "copy".into()]);
+    } else {
+        if spec.start_number == 0 {
+            // Trim the first 32ms on gen_0 so AAC's -1024-sample priming frame
+            // lands at a non-negative tfdt while preserving -copyts A/V sync.
+            args.extend(["-af".into(), "atrim=start=0.032".into()]);
+        }
+        args.extend(["-c:a".into(), "aac".into(), "-b:a".into(), "192k".into()]);
+        if (1..=2).contains(&spec.max_channels) {
+            args.extend(["-ac".into(), spec.max_channels.to_string()]);
+        }
+    }
+}
+
+fn append_video_or_muxed_args(
+    args: &mut Vec<String>,
+    spec: &HlsRunnerInvocation<'_>,
+    fonts: Option<&crate::assets::Extraction>,
+) {
+    let video_transcode = spec.mode == DELIVERY_MODE_VIDEO_TRANSCODE;
+    let muxed = spec.stream_kind == HlsStreamKind::Muxed;
     let (init, encode) = encoder(
         spec.hw_accel,
         spec.vaapi_device,
         spec.scale_height,
         spec.tone_map,
     );
-    if video {
+    if video_transcode {
         args.extend(init);
         if spec.start_position_seconds > 0.0 {
             args.extend(["-ss".into(), format!("{:.6}", spec.start_position_seconds)]);
@@ -58,18 +125,28 @@ pub(crate) fn hls_runner_args(
         args.extend(["-ss".into(), format!("{:.6}", spec.seek_target_seconds)]);
     }
     if let Some(assets) = fonts {
-        assets.dump_fonts(&mut args, spec.output_dir);
+        assets.dump_fonts(args, spec.output_dir);
     }
     args.extend(input_args(spec.input_port));
-    if !video {
+    if !video_transcode {
         // Keep a unified timestamp base across gen 0 (t=0) and seek generations.
         args.push("-copyts".into());
     }
     // Prevent avoid_negative_ts from shifting only gen 0 (t=0) by an extra
     // B-frame reorder delay relative to seek generations.
     args.extend(["-avoid_negative_ts".into(), "disabled".into()]);
-    args.extend(["-map".into(), "0:V:0".into(), "-map".into(), "0:a:0".into()]);
-    if video {
+    if muxed {
+        args.extend(["-map".into(), "0:V:0".into(), "-map".into(), "0:a:0".into()]);
+    } else {
+        args.extend([
+            "-map".into(),
+            "0:V:0".into(),
+            "-an".into(),
+            "-sn".into(),
+            "-dn".into(),
+        ]);
+    }
+    if video_transcode {
         args.extend(encode);
         // Disable B-frame reordering in fragmented empty_moov HLS transcode so
         // video PTS matches playlist boundaries and audio/ASS timestamps without
@@ -96,25 +173,30 @@ pub(crate) fn hls_runner_args(
             args.extend(["-tag:v".into(), "hvc1".into()]);
         }
     }
-    if spec.mode == DELIVERY_MODE_LOSSLESS_REMUX {
-        args.extend(["-c:a".into(), "copy".into()]);
-    } else {
-        if spec.start_number == 0 {
-            // Trim the first 32ms on gen_0 so AAC's -1024-sample priming frame
-            // lands at a non-negative tfdt while preserving -copyts A/V sync.
-            args.extend(["-af".into(), "atrim=start=0.032".into()]);
-        }
-        args.extend(["-c:a".into(), "aac".into(), "-b:a".into(), "192k".into()]);
-        if (1..=2).contains(&spec.max_channels) {
-            args.extend(["-ac".into(), spec.max_channels.to_string()]);
+    if muxed {
+        if spec.mode == DELIVERY_MODE_LOSSLESS_REMUX {
+            args.extend(["-c:a".into(), "copy".into()]);
+        } else {
+            if spec.start_number == 0 {
+                // Trim the first 32ms on gen_0 so AAC's -1024-sample priming frame
+                // lands at a non-negative tfdt while preserving -copyts A/V sync.
+                args.extend(["-af".into(), "atrim=start=0.032".into()]);
+            }
+            args.extend(["-c:a".into(), "aac".into(), "-b:a".into(), "192k".into()]);
+            if (1..=2).contains(&spec.max_channels) {
+                args.extend(["-ac".into(), spec.max_channels.to_string()]);
+            }
         }
     }
-    if video && spec.start_position_seconds > 0.0 {
+    if video_transcode && spec.start_position_seconds > 0.0 {
         args.extend([
             "-output_ts_offset".into(),
             format!("{:.6}", spec.start_position_seconds),
         ]);
     }
+}
+
+fn append_segment_muxer_args(args: &mut Vec<String>, spec: &HlsRunnerInvocation<'_>) {
     args.extend([
         "-f".into(),
         "segment".into(),
@@ -159,9 +241,8 @@ pub(crate) fn hls_runner_args(
     }
     args.push(
         spec.output_dir
-            .join("seg_%05d.m4s")
+            .join(spec.stream_kind.segment_pattern())
             .to_string_lossy()
             .into_owned(),
     );
-    args
 }

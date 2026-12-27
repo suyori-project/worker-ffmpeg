@@ -27,7 +27,7 @@ use tower_service::Service;
 
 use crate::{
     WorkerFfmpegPlugin,
-    hls::{HlsSession, SegmentOutcome},
+    hls::{HlsSession, HlsStreamKind, SegmentOutcome},
     progressive::OutputState,
     trickplay::{Preview, PreviewState},
 };
@@ -50,8 +50,19 @@ pub(super) enum WaitOutcome {
 
 enum AssetKind {
     Static,
-    MemoryBytes(Bytes),
-    HlsSegment { hls: Arc<HlsSession>, index: usize },
+    HlsPlaylist {
+        bytes: Bytes,
+        prewarm: Option<(Arc<HlsSession>, usize)>,
+    },
+    HlsAudioInit {
+        hls: Arc<HlsSession>,
+        track_idx: usize,
+    },
+    HlsSegment {
+        hls: Arc<HlsSession>,
+        kind: HlsStreamKind,
+        index: usize,
+    },
     ProgressiveStream(watch::Receiver<OutputState>),
     PendingSubtitle(watch::Receiver<OutputState>),
     Preview(Preview),
@@ -91,10 +102,22 @@ impl WorkerFfmpegPlugin {
         let (mime, kind) = if let Some(playlist) = session.hls_playlist(filename) {
             (
                 "application/vnd.apple.mpegurl",
-                AssetKind::MemoryBytes(playlist),
+                AssetKind::HlsPlaylist {
+                    bytes: playlist.bytes,
+                    prewarm: playlist.prewarm,
+                },
             )
-        } else if let Some((hls, index)) = session.hls_segment(filename) {
-            ("video/iso.segment", AssetKind::HlsSegment { hls, index })
+        } else if let Some((hls, track_idx)) = session.hls_audio_init(filename) {
+            ("audio/mp4", AssetKind::HlsAudioInit { hls, track_idx })
+        } else if let Some((hls, stream_kind, index)) = session.hls_segment(filename) {
+            (
+                stream_kind.segment_mime(),
+                AssetKind::HlsSegment {
+                    hls,
+                    kind: stream_kind,
+                    index,
+                },
+            )
         } else if let (Some(mime), Some(render)) =
             (Preview::mime(filename), session.preview.as_ref())
         {
@@ -152,12 +175,32 @@ async fn serve_asset(
         .await
         .ok_or(StatusCode::NOT_FOUND)?;
     match kind {
-        AssetKind::MemoryBytes(bytes) => serve_memory(bytes, mime, expires, request),
-        AssetKind::HlsSegment { hls, index } => match hls.ensure_segment(index, expires).await {
-            SegmentOutcome::Ready(seg_path) => serve_static(seg_path, mime, expires, request).await,
-            SegmentOutcome::RetryLater => Ok(retry_later()),
-            SegmentOutcome::NotFound => Err(StatusCode::NOT_FOUND),
-        },
+        AssetKind::HlsPlaylist { bytes, prewarm } => {
+            if request.method() == Method::GET
+                && let Some((hls, track_idx)) = prewarm
+            {
+                hls.prewarm_audio_track(track_idx);
+            }
+            serve_memory(bytes, mime, expires, request)
+        }
+        AssetKind::HlsAudioInit { hls, track_idx } => {
+            match hls.ensure_audio_init(track_idx, expires).await {
+                SegmentOutcome::Ready(init_path) => {
+                    serve_static(init_path, mime, expires, request).await
+                }
+                SegmentOutcome::RetryLater => Ok(retry_later()),
+                SegmentOutcome::NotFound => Err(StatusCode::NOT_FOUND),
+            }
+        }
+        AssetKind::HlsSegment { hls, kind, index } => {
+            match hls.ensure_segment(kind, index, expires).await {
+                SegmentOutcome::Ready(seg_path) => {
+                    serve_static(seg_path, mime, expires, request).await
+                }
+                SegmentOutcome::RetryLater => Ok(retry_later()),
+                SegmentOutcome::NotFound => Err(StatusCode::NOT_FOUND),
+            }
+        }
         AssetKind::Preview(render) => match render.ready(expires).await {
             PreviewState::Ready => serve_static(path, mime, expires, request).await,
             PreviewState::Pending => Ok(retry_later()),

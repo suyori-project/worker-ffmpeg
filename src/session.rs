@@ -24,7 +24,7 @@ use crate::{
     Inner, OutputFormat, WorkerFfmpegConfig, WorkerFfmpegPlugin,
     assets::Extraction,
     diagnostics::StartRejectionContext,
-    plan::{accepts_depth, format_depth_limit, is_hdr_profile},
+    plan::{accepts_depth, format_depth_limit, is_hdr_profile, normalize_codec_name},
     plan_transform,
     probe::Probe,
     source::Upstream,
@@ -218,6 +218,19 @@ impl WorkerFfmpegPlugin {
         }
         if client.max_audio_channels > 0 && input.audio()?.channels > client.max_audio_channels {
             limits.allow_lossless_remux = false;
+        }
+        let audio_tracks = input.audio_tracks();
+        if audio_tracks.len() >= 2 && may_use_hls {
+            let primary_codec = normalize_codec_name(&media.audio_codec);
+            let all_audio_copyable = audio_tracks.iter().all(|t| {
+                normalize_codec_name(&t.codec_name) == primary_codec
+                    && (client.max_audio_channels == 0 || t.channels <= client.max_audio_channels)
+            });
+            if !all_audio_copyable && limits.allow_audio_transcode {
+                // Force uniform AAC transcoding across all tracks for glitch-free
+                // MSE SourceBuffer switching when tracks differ in codec or exceed channels.
+                limits.allow_lossless_remux = false;
+            }
         }
         let encoders = if limits.allow_video_transcode {
             self.available_encoders().await

@@ -13,7 +13,7 @@ use tokio::task::JoinHandle;
 use crate::{
     OutputFormat,
     assets::Files,
-    hls::{HlsSession, runner::parse_segment_index},
+    hls::{HlsSession, HlsStreamKind},
     process::ManagedProcess,
     progressive::OutputState,
     trickplay::Preview,
@@ -26,6 +26,11 @@ fn monotonic_epoch() -> Instant {
 
 fn now_ms() -> u64 {
     monotonic_epoch().elapsed().as_millis() as u64
+}
+
+pub(crate) struct HlsPlaylistAsset {
+    pub bytes: Bytes,
+    pub prewarm: Option<(Arc<HlsSession>, usize)>,
 }
 
 pub(crate) struct Session {
@@ -160,19 +165,27 @@ impl Session {
         self.pending_subtitles.get(name).copied()
     }
 
-    pub fn hls_playlist(&self, name: &str) -> Option<Bytes> {
-        if name == "index.m3u8"
-            && let Some(hls) = &self.hls
-        {
-            return Some(Bytes::copy_from_slice(hls.playlist_m3u8().as_bytes()));
-        }
-        None
+    pub fn hls_playlist(&self, name: &str) -> Option<HlsPlaylistAsset> {
+        let hls = self.hls.as_ref()?;
+        let (bytes, prewarm_track) = hls.playlist_for_name(name)?;
+        let prewarm = prewarm_track.map(|track_idx| (Arc::clone(hls), track_idx));
+        Some(HlsPlaylistAsset { bytes, prewarm })
     }
 
-    pub fn hls_segment(&self, name: &str) -> Option<(Arc<HlsSession>, usize)> {
+    pub fn hls_audio_init(&self, name: &str) -> Option<(Arc<HlsSession>, usize)> {
         let hls = self.hls.as_ref()?;
-        let idx = parse_segment_index(name)?;
-        hls.has_segment(idx).then(|| (Arc::clone(hls), idx))
+        if !hls.is_multi_audio() {
+            return None;
+        }
+        let track_idx = HlsStreamKind::parse_audio_init_name(name)?;
+        (track_idx < hls.audio_track_count()).then(|| (Arc::clone(hls), track_idx))
+    }
+
+    pub fn hls_segment(&self, name: &str) -> Option<(Arc<HlsSession>, HlsStreamKind, usize)> {
+        let hls = self.hls.as_ref()?;
+        let (kind, idx) = HlsStreamKind::parse_segment_name(name)?;
+        (hls.accepts_stream_kind(kind) && hls.has_segment(idx))
+            .then(|| (Arc::clone(hls), kind, idx))
     }
 
     pub fn content_type(&self, name: &str) -> Option<&'static str> {
@@ -192,11 +205,18 @@ impl Session {
             return Some("video/mp2t");
         }
         if format == OutputFormat::HlsFmp4 {
-            if name == "init.mp4" {
-                return Some("video/mp4");
-            }
-            if is_numbered_segment(name, ".m4s") {
-                return Some("video/iso.segment");
+            let multi_audio = self.hls.as_ref().is_some_and(|h| h.is_multi_audio());
+            if multi_audio {
+                if name == "init_v.mp4" {
+                    return Some("video/mp4");
+                }
+            } else {
+                if name == "init.mp4" {
+                    return Some("video/mp4");
+                }
+                if is_numbered_segment(name, ".m4s") {
+                    return Some("video/iso.segment");
+                }
             }
         }
         None

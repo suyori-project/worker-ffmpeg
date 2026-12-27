@@ -2,13 +2,13 @@
 //!
 //! Validates finalized `.m4s` segments with zero subprocess overhead by seeking
 //! top-level boxes (`moof`/`mdat` bounds) without loading `mdat` payload bytes
-//! into memory, verifying non-zero `trun` sample counts and optional video
-//! fragment duration against `init.mp4`.
+//! into memory, verifying non-zero `trun` sample counts and optional video or
+//! audio fragment duration against `init*.mp4`.
 use std::collections::HashMap;
 use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::Path;
 
-/// Safety cap for reading `init.mp4` into memory (4 MiB).
+/// Safety cap for reading `init*.mp4` into memory (4 MiB).
 const MAX_INIT_BYTES: u64 = 4 << 20;
 /// Safety cap for reading a single `moof` metadata box into memory (16 MiB).
 const MAX_MOOF_BYTES: u64 = 16 << 20;
@@ -19,13 +19,15 @@ pub(crate) const PREMATURE_TRUNCATION_MIN_EXPECTED_SECS: f64 = 1.5;
 /// Minimum fraction of expected segment duration required for the trailing
 /// segment of a prematurely-exited runner.
 pub(crate) const PREMATURE_TRUNCATION_MIN_DURATION_RATIO: f64 = 0.25;
-/// Minimum video sample count required for a trailing segment on premature exit
-/// when expected segment duration is at least `PREMATURE_TRUNCATION_MIN_EXPECTED_SECS`.
-pub(crate) const PREMATURE_TRUNCATION_MIN_VIDEO_SAMPLES: u64 = 2;
+/// Minimum primary track sample count required for a trailing segment on
+/// premature exit when expected segment duration is at least
+/// `PREMATURE_TRUNCATION_MIN_EXPECTED_SECS`.
+pub(crate) const PREMATURE_TRUNCATION_MIN_TRACK_SAMPLES: u64 = 2;
 
-/// Video track timing metadata extracted once from canonical `init.mp4`.
+/// Primary track timing metadata extracted once from an ISO-BMFF `init*.mp4`
+/// (`vide` for video/muxed streams, `soun` for demuxed audio streams).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct InitVideoTrack {
+pub(crate) struct InitTrack {
     pub track_id: u32,
     pub timescale: u32,
     pub default_sample_duration: Option<u32>,
@@ -49,9 +51,9 @@ pub(crate) struct SegmentStats {
 }
 
 impl SegmentStats {
-    /// Return the total video sample count for this segment using `init` track
+    /// Return the total sample count for the target track using `init` track
     /// identity when available (falling back to track 1 if absent).
-    pub(crate) fn video_samples(&self, init: Option<&InitVideoTrack>) -> Option<u64> {
+    pub(crate) fn track_samples(&self, init: Option<&InitTrack>) -> Option<u64> {
         if let Some(track) = init {
             return Some(
                 self.tracks
@@ -62,9 +64,9 @@ impl SegmentStats {
         self.tracks.get(&1).map(|t| t.sample_count)
     }
 
-    /// Estimate video track duration in seconds using `init` timescale and
+    /// Estimate target track duration in seconds using `init` timescale and
     /// `trun` / `tfhd` / `trex` sample durations.
-    pub(crate) fn video_duration_secs(&self, init: &InitVideoTrack) -> Option<f64> {
+    pub(crate) fn track_duration_secs(&self, init: &InitTrack) -> Option<f64> {
         if init.timescale == 0 {
             return None;
         }
@@ -82,6 +84,16 @@ impl SegmentStats {
             )?
         };
         Some(ticks as f64 / f64::from(init.timescale))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn video_samples(&self, init: Option<&InitTrack>) -> Option<u64> {
+        self.track_samples(init)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn video_duration_secs(&self, init: &InitTrack) -> Option<f64> {
+        self.track_duration_secs(init)
     }
 }
 
@@ -101,23 +113,53 @@ pub(crate) async fn inspect_segment_file(path: &Path) -> Option<SegmentStats> {
     .flatten()
 }
 
-/// Parse canonical `init.mp4` from disk to extract video track ID, timescale,
-/// and optional `mvex/trex` default sample duration.
-pub(crate) async fn parse_init_video_track_file(path: &Path) -> Option<InitVideoTrack> {
+/// Parse canonical `init.mp4` / `init_v.mp4` from disk to extract video track
+/// ID, timescale, and optional `mvex/trex` default sample duration.
+pub(crate) async fn parse_init_video_track_file(path: &Path) -> Option<InitTrack> {
+    parse_init_track_file(path, *b"vide").await
+}
+
+/// Parse an audio-only `init_a*.mp4` from disk to extract audio track ID,
+/// timescale, and optional `mvex/trex` default sample duration.
+pub(crate) async fn parse_init_audio_track_file(path: &Path) -> Option<InitTrack> {
+    parse_init_track_file(path, *b"soun").await
+}
+
+/// Read and strictly validate an audio-only `init_a*_gen_*.mp4` from disk,
+/// returning both parsed track metadata and the exact validated bytes so the
+/// caller can atomically publish canonical `init_a*.mp4`.
+pub(crate) async fn read_valid_init_audio_file(path: &Path) -> Option<(InitTrack, Vec<u8>)> {
     let owned = path.to_path_buf();
     tokio::task::spawn_blocking(move || {
-        let file = std::fs::File::open(&owned).ok()?;
-        let meta = file.metadata().ok()?;
-        if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_INIT_BYTES {
-            return None;
-        }
-        let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).ok()?);
-        file.take(MAX_INIT_BYTES).read_to_end(&mut bytes).ok()?;
-        parse_init_video_track(&bytes)
+        let bytes = read_init_bytes(&owned)?;
+        let track = parse_init_audio_track(&bytes)?;
+        Some((track, bytes))
     })
     .await
     .ok()
     .flatten()
+}
+
+async fn parse_init_track_file(path: &Path, handler: [u8; 4]) -> Option<InitTrack> {
+    let owned = path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let bytes = read_init_bytes(&owned)?;
+        parse_init_track(&bytes, &handler)
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+fn read_init_bytes(path: &Path) -> Option<Vec<u8>> {
+    let file = std::fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_INIT_BYTES {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).ok()?);
+    file.take(MAX_INIT_BYTES).read_to_end(&mut bytes).ok()?;
+    Some(bytes)
 }
 
 /// Validate an in-memory ISO-BMFF media segment slice.
@@ -132,29 +174,40 @@ pub(crate) fn validate_fmp4_segment(data: &[u8]) -> Option<SegmentStats> {
 pub(crate) fn is_truncated_premature_segment(
     stats: &SegmentStats,
     expected_secs: f64,
-    init_video: Option<&InitVideoTrack>,
+    init_track: Option<&InitTrack>,
 ) -> bool {
     if !expected_secs.is_finite() || expected_secs < PREMATURE_TRUNCATION_MIN_EXPECTED_SECS {
         return false;
     }
-    if let Some(init) = init_video {
-        if stats.video_samples(Some(init)).unwrap_or(0) < PREMATURE_TRUNCATION_MIN_VIDEO_SAMPLES {
+    if let Some(init) = init_track {
+        if stats.track_samples(Some(init)).unwrap_or(0) < PREMATURE_TRUNCATION_MIN_TRACK_SAMPLES {
             return true;
         }
-        if let Some(dur) = stats.video_duration_secs(init)
+        if let Some(dur) = stats.track_duration_secs(init)
             && dur < expected_secs * PREMATURE_TRUNCATION_MIN_DURATION_RATIO
         {
             return true;
         }
         return false;
     }
-    let samples = stats.video_samples(None).unwrap_or(stats.total_samples);
-    samples < PREMATURE_TRUNCATION_MIN_VIDEO_SAMPLES
+    let samples = stats.track_samples(None).unwrap_or(stats.total_samples);
+    samples < PREMATURE_TRUNCATION_MIN_TRACK_SAMPLES
 }
 
-/// Parse video track ID, `mdhd` timescale, and optional `mvex/trex` default
-/// sample duration from an ISO-BMFF `init.mp4` payload.
-pub(crate) fn parse_init_video_track(data: &[u8]) -> Option<InitVideoTrack> {
+/// Parse video (`vide`) track ID, `mdhd` timescale, and optional `mvex/trex`
+/// default sample duration from an ISO-BMFF `init*.mp4` payload.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn parse_init_video_track(data: &[u8]) -> Option<InitTrack> {
+    parse_init_track(data, b"vide")
+}
+
+/// Parse audio (`soun`) track ID, `mdhd` timescale, and optional `mvex/trex`
+/// default sample duration from an ISO-BMFF `init_a*.mp4` payload.
+pub(crate) fn parse_init_audio_track(data: &[u8]) -> Option<InitTrack> {
+    parse_init_track(data, b"soun")
+}
+
+fn parse_init_track(data: &[u8], handler: &[u8; 4]) -> Option<InitTrack> {
     let mut moov_payload: Option<&[u8]> = None;
     for box_res in iter_slice_boxes(data) {
         let (kind, payload) = box_res?;
@@ -165,14 +218,14 @@ pub(crate) fn parse_init_video_track(data: &[u8]) -> Option<InitVideoTrack> {
     }
     let moov = moov_payload?;
 
-    let mut video_track: Option<(u32, u32)> = None;
+    let mut matched_track: Option<(u32, u32)> = None;
     let mut trex_defaults: HashMap<u32, u32> = HashMap::new();
 
     for box_res in iter_slice_boxes(moov) {
         let (kind, payload) = box_res?;
-        if kind == *b"trak" && video_track.is_none() {
-            if let Some(found) = parse_video_trak(payload) {
-                video_track = Some(found);
+        if kind == *b"trak" && matched_track.is_none() {
+            if let Some(found) = parse_trak(payload, handler) {
+                matched_track = Some(found);
             }
         } else if kind == *b"mvex" {
             for mvex_child in iter_slice_boxes(payload) {
@@ -186,9 +239,9 @@ pub(crate) fn parse_init_video_track(data: &[u8]) -> Option<InitVideoTrack> {
         }
     }
 
-    let (track_id, timescale) = video_track?;
+    let (track_id, timescale) = matched_track?;
     let default_sample_duration = trex_defaults.get(&track_id).copied().filter(|&d| d > 0);
-    Some(InitVideoTrack {
+    Some(InitTrack {
         track_id,
         timescale,
         default_sample_duration,
@@ -510,9 +563,9 @@ fn parse_trun(payload: &[u8], default_sample_duration: Option<u32>) -> Option<(u
     }
 }
 
-fn parse_video_trak(trak: &[u8]) -> Option<(u32, u32)> {
+fn parse_trak(trak: &[u8], handler: &[u8; 4]) -> Option<(u32, u32)> {
     let mut track_id: Option<u32> = None;
-    let mut is_video = false;
+    let mut matched = false;
     let mut timescale = 0u32;
 
     for child in iter_slice_boxes(trak) {
@@ -523,7 +576,7 @@ fn parse_video_trak(trak: &[u8]) -> Option<(u32, u32)> {
             for mdia_child in iter_slice_boxes(payload) {
                 let (mk, mp) = mdia_child?;
                 match &mk {
-                    b"hdlr" if mp.len() >= 12 && &mp[8..12] == b"vide" => is_video = true,
+                    b"hdlr" if mp.len() >= 12 && &mp[8..12] == handler => matched = true,
                     b"mdhd" => timescale = parse_mdhd_timescale(mp).unwrap_or(0),
                     _ => {}
                 }
@@ -531,7 +584,7 @@ fn parse_video_trak(trak: &[u8]) -> Option<(u32, u32)> {
         }
     }
 
-    if is_video && timescale > 0 {
+    if matched && timescale > 0 {
         Some((track_id?, timescale))
     } else {
         None
@@ -617,20 +670,39 @@ pub(crate) fn build_test_init_mp4(
     timescale: u32,
     trex_default_duration: u32,
 ) -> Vec<u8> {
+    build_test_init_mp4_with_handler(b"vide", video_track_id, timescale, trex_default_duration)
+}
+
+#[cfg(test)]
+pub(crate) fn build_test_audio_init_mp4(
+    audio_track_id: u32,
+    timescale: u32,
+    trex_default_duration: u32,
+) -> Vec<u8> {
+    build_test_init_mp4_with_handler(b"soun", audio_track_id, timescale, trex_default_duration)
+}
+
+#[cfg(test)]
+fn build_test_init_mp4_with_handler(
+    handler: &[u8; 4],
+    track_id: u32,
+    timescale: u32,
+    trex_default_duration: u32,
+) -> Vec<u8> {
     let ftyp = make_box(b"ftyp", b"iso5\x00\x00\x00\x01iso5");
     let mut tkhd = vec![0u8; 24];
-    tkhd[12..16].copy_from_slice(&video_track_id.to_be_bytes());
+    tkhd[12..16].copy_from_slice(&track_id.to_be_bytes());
     let mut mdhd = vec![0u8; 20];
     mdhd[12..16].copy_from_slice(&timescale.to_be_bytes());
     let mut hdlr = vec![0u8; 16];
-    hdlr[8..12].copy_from_slice(b"vide");
+    hdlr[8..12].copy_from_slice(handler);
     let mdia = make_box(
         b"mdia",
         &[make_box(b"mdhd", &mdhd), make_box(b"hdlr", &hdlr)].concat(),
     );
     let trak = make_box(b"trak", &[make_box(b"tkhd", &tkhd), mdia].concat());
     let mut trex = vec![0u8; 24];
-    trex[4..8].copy_from_slice(&video_track_id.to_be_bytes());
+    trex[4..8].copy_from_slice(&track_id.to_be_bytes());
     trex[12..16].copy_from_slice(&trex_default_duration.to_be_bytes());
     let mvex = make_box(b"mvex", &make_box(b"trex", &trex));
     let moov = make_box(b"moov", &[trak, mvex].concat());
@@ -820,6 +892,120 @@ mod tests {
         assert!(
             (3.0..=5.0).contains(&dur),
             "expected ~4.0s segment duration, got {dur}"
+        );
+        assert!(!is_truncated_premature_segment(&stats, 4.0, Some(&init)));
+    }
+
+    #[test]
+    fn parses_audio_soun_init_and_detects_truncated_audio_segments() {
+        let audio_init_bytes = build_test_audio_init_mp4(1, 48000, 1024);
+        assert!(parse_init_video_track(&audio_init_bytes).is_none());
+        let audio_init = parse_init_audio_track(&audio_init_bytes).expect("valid soun init");
+        assert_eq!(audio_init.track_id, 1);
+        assert_eq!(audio_init.timescale, 48000);
+        assert_eq!(audio_init.default_sample_duration, Some(1024));
+
+        let video_init_bytes = build_test_init_mp4(1, 24000, 1000);
+        assert!(parse_init_audio_track(&video_init_bytes).is_none());
+
+        // 187 AAC frames * 1024 / 48000 ~= 3.989s -> valid for 4.0s expected.
+        let full_audio = build_test_fmp4_segment(1, 187, 1024, &[0x33; 128]);
+        let full_stats = validate_fmp4_segment(&full_audio).unwrap();
+        let dur = full_stats.track_duration_secs(&audio_init).unwrap();
+        assert!((dur - 3.989_333).abs() < 0.01);
+        assert!(!is_truncated_premature_segment(
+            &full_stats,
+            4.0,
+            Some(&audio_init)
+        ));
+
+        // 10 AAC frames (~0.21s < 25% of 4.0s) -> rejected as truncated.
+        let short_audio = build_test_fmp4_segment(1, 10, 1024, &[0x44; 64]);
+        let short_stats = validate_fmp4_segment(&short_audio).unwrap();
+        assert!(is_truncated_premature_segment(
+            &short_stats,
+            4.0,
+            Some(&audio_init)
+        ));
+    }
+
+    #[tokio::test]
+    async fn accepts_real_ffmpeg_audio_only_fmp4_init_and_segments() {
+        let has_ffmpeg = Command::new("ffmpeg")
+            .arg("-version")
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !has_ffmpeg {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let out = Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=8",
+                "-map",
+                "0:a:0",
+                "-vn",
+                "-sn",
+                "-dn",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "192k",
+                "-f",
+                "segment",
+                "-segment_format",
+                "mp4",
+                "-segment_format_options",
+                "movflags=+frag_keyframe+empty_moov+default_base_moof+frag_discont+delay_moov",
+                "-segment_header_filename",
+                dir.path().join("init_a0.mp4").to_str().unwrap(),
+                "-individual_header_trailer",
+                "0",
+                "-segment_time_delta",
+                "0.05",
+                "-segment_times",
+                "4.0",
+                dir.path().join("seg_a0_%05d.m4s").to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "ffmpeg failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        assert!(
+            parse_init_video_track_file(&dir.path().join("init_a0.mp4"))
+                .await
+                .is_none()
+        );
+        let init = parse_init_audio_track_file(&dir.path().join("init_a0.mp4"))
+            .await
+            .expect("must parse real FFmpeg audio init_a0.mp4");
+        assert!(init.timescale > 0);
+        let (read_init, bytes) = read_valid_init_audio_file(&dir.path().join("init_a0.mp4"))
+            .await
+            .expect("must read validated audio init bytes");
+        assert_eq!(read_init, init);
+        assert!(!bytes.is_empty());
+
+        let stats = inspect_segment_file(&dir.path().join("seg_a0_00000.m4s"))
+            .await
+            .expect("must validate real FFmpeg seg_a0_00000.m4s");
+        assert!(stats.moof_count >= 1);
+        assert!(stats.nonempty_mdat_count >= 1);
+        assert!(stats.track_samples(Some(&init)).unwrap() >= 100);
+        let dur = stats.track_duration_secs(&init).unwrap();
+        assert!(
+            (3.0..=5.0).contains(&dur),
+            "expected ~4.0s audio segment duration, got {dur}"
         );
         assert!(!is_truncated_premature_segment(&stats, 4.0, Some(&init)));
     }

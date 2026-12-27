@@ -22,6 +22,8 @@ use crate::{
 mod metadata;
 
 const MAX_METADATA_BYTES: u64 = 1 << 20;
+/// Maximum embedded audio tracks exposed for multi-audio VOD HLS.
+pub(crate) const MAX_HLS_AUDIO_TRACKS: usize = 16;
 const FAST_SOURCE_PROBESIZE: &str = "1048576";
 const FAST_SOURCE_ANALYZEDURATION: &str = "1000000";
 const FIELDS: &str = concat!(
@@ -29,7 +31,7 @@ const FIELDS: &str = concat!(
     ",pix_fmt,bits_per_raw_sample",
     ":stream_disposition=attached_pic,forced,default,hearing_impaired",
     ":stream_side_data=side_data_type,dv_profile,dv_bl_signal_compatibility_id",
-    ":stream_tags=language,title,mimetype:format=duration,format_name",
+    ":stream_tags=language,title,mimetype:format=duration,format_name,bit_rate",
     ":chapter=start_time,end_time:chapter_tags=title",
 );
 
@@ -66,7 +68,7 @@ pub(crate) struct Stream {
 #[serde(default)]
 pub(crate) struct Disposition {
     attached_pic: u32,
-    default: u32,
+    pub default: u32,
     pub forced: u32,
     pub hearing_impaired: u32,
 }
@@ -100,6 +102,7 @@ struct Chapter {
 struct Format {
     duration: String,
     format_name: String,
+    bit_rate: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -365,6 +368,15 @@ impl Probe {
             .filter(|n| n.is_finite() && *n > 0.0 && *n <= 604800.0)
     }
 
+    pub(crate) fn bitrate_bps(&self) -> Option<u64> {
+        self.format
+            .bit_rate
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .filter(|&bps| bps > 0)
+    }
+
     pub fn chapters(&self, offset: f64) -> Vec<ChapterMark> {
         let mut chapters: Vec<_> = self
             .chapters
@@ -407,9 +419,42 @@ impl Probe {
             .ok_or_else(|| ConnectError::failed_precondition("no usable audio track"))
     }
 
+    /// Return all usable embedded audio streams in container order, capped at
+    /// [`MAX_HLS_AUDIO_TRACKS`].
+    pub(crate) fn audio_tracks(&self) -> Vec<&Stream> {
+        self.streams
+            .iter()
+            .filter(|s| s.codec_type == "audio" && !s.codec_name.is_empty())
+            .take(MAX_HLS_AUDIO_TRACKS)
+            .collect()
+    }
+
+    /// Return usable embedded audio streams paired with their container audio
+    /// stream ordinal (`0:a:{ordinal}` for FFmpeg `-map`), capped at
+    /// [`MAX_HLS_AUDIO_TRACKS`].
+    pub(crate) fn audio_tracks_with_source_ordinal(&self) -> Vec<(usize, &Stream)> {
+        self.streams
+            .iter()
+            .filter(|s| s.codec_type == "audio")
+            .enumerate()
+            .filter(|(_, s)| !s.codec_name.is_empty())
+            .take(MAX_HLS_AUDIO_TRACKS)
+            .collect()
+    }
+
     pub fn describe(&self) -> Result<MediaStreamDescriptor, ConnectError> {
-        let video = self.video()?;
         let audio = self.audio()?;
+        self.describe_video_with_audio(&audio.codec_name)
+    }
+
+    /// Build a [`MediaStreamDescriptor`] from the probed video track paired
+    /// with a caller-supplied audio codec (used for verifying demuxed
+    /// video-only multi-audio HLS startup segments).
+    pub fn describe_video_with_audio(
+        &self,
+        audio_codec: &str,
+    ) -> Result<MediaStreamDescriptor, ConnectError> {
+        let video = self.video()?;
         let hdr = video
             .dynamic_range()
             .0
@@ -418,7 +463,7 @@ impl Probe {
             width: video.width,
             height: video.height,
             video_codec: video.codec_name.clone(),
-            audio_codec: audio.codec_name.clone(),
+            audio_codec: audio_codec.to_owned(),
             hdr_profile: hdr.into(),
             ..Default::default()
         })
@@ -540,5 +585,68 @@ sys.stdout.write(json.dumps(data))
         let p = Probe::source(&cfg, 9999).await.unwrap();
         assert!(p.video().is_ok());
         assert_eq!(std::fs::read_to_string(&log_path).unwrap(), "fast\nfull\n");
+    }
+
+    #[test]
+    fn audio_tracks_caps_at_16_and_completeness_checks_all_audio_tracks() {
+        let mut streams = vec![serde_json::json!({
+            "index": 0,
+            "codec_type": "video",
+            "codec_name": "hevc",
+            "width": 1920,
+            "height": 1080,
+            "pix_fmt": "yuv420p10le"
+        })];
+        for i in 1..=20 {
+            streams.push(serde_json::json!({
+                "index": i,
+                "codec_type": "audio",
+                "codec_name": "opus",
+                "channels": 2,
+                "tags": {"language": "jpn"}
+            }));
+        }
+        let probe: Probe = serde_json::from_value(serde_json::json!({
+            "format": {"duration": "120.0", "format_name": "matroska,webm", "bit_rate": "5000000"},
+            "streams": streams
+        }))
+        .unwrap();
+        assert_eq!(probe.audio_tracks().len(), MAX_HLS_AUDIO_TRACKS);
+        assert_eq!(
+            probe.audio_tracks_with_source_ordinal().len(),
+            MAX_HLS_AUDIO_TRACKS
+        );
+        assert_eq!(probe.bitrate_bps(), Some(5_000_000));
+        assert!(probe.is_complete_for_transform());
+
+        // Missing channel count on the second audio track marks probe incomplete.
+        let incomplete: Probe = serde_json::from_value(serde_json::json!({
+            "format": {"duration": "120.0", "format_name": "matroska,webm"},
+            "streams": [
+                {"index": 0, "codec_type": "video", "codec_name": "h264", "width": 1280, "height": 720, "pix_fmt": "yuv420p"},
+                {"index": 1, "codec_type": "audio", "codec_name": "aac", "channels": 2},
+                {"index": 2, "codec_type": "audio", "codec_name": "opus", "channels": 0}
+            ]
+        }))
+        .unwrap();
+        assert!(!incomplete.is_complete_for_transform());
+
+        // Video-only fMP4 probe can still be described with a supplied audio codec.
+        let video_only: Probe = serde_json::from_value(serde_json::json!({
+            "format": {"duration": "4.0", "format_name": "mov,mp4,m4a,3gp,3g2,mj2"},
+            "streams": [
+                {"index": 0, "codec_type": "video", "codec_name": "hevc", "width": 1920, "height": 1080, "pix_fmt": "yuv420p10le", "color_transfer": "smpte2084"}
+            ]
+        }))
+        .unwrap();
+        assert!(video_only.describe().is_err());
+        let desc = video_only.describe_video_with_audio("aac").unwrap();
+        assert_eq!(desc.video_codec, "hevc");
+        assert_eq!(desc.audio_codec, "aac");
+        assert_eq!((desc.width, desc.height), (1920, 1080));
+        assert_eq!(
+            desc.hdr_profile.as_known(),
+            Some(HdrProfile::HDR_PROFILE_HDR10)
+        );
     }
 }
