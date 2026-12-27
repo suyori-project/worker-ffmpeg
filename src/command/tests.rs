@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     DEFAULT_MAX_FONT_BYTES, DEFAULT_MAX_FONT_TOTAL_BYTES, DEFAULT_MAX_FONTS, FontBudget,
-    assets::Extraction,
+    assets::Extraction, hls::HlsStreamKind,
 };
 use serde_json::json;
 use suyori_contracts::suyori::common::v1::ClientCapabilities;
@@ -159,6 +159,8 @@ fn hls_runner_args_preserve_timestamps_hevc_tag_and_exact_segment_boundaries() {
     let gen0_args = hls_runner_args(
         &HlsRunnerInvocation {
             input_port: 5555,
+            stream_kind: HlsStreamKind::Muxed,
+            source_audio_ordinal: 0,
             mode: DELIVERY_MODE_LOSSLESS_REMUX,
             hw_accel: HARDWARE_ACCEL_KIND_NONE,
             vaapi_device: "/dev/dri/renderD128",
@@ -201,6 +203,8 @@ fn hls_runner_args_preserve_timestamps_hevc_tag_and_exact_segment_boundaries() {
     let copy_args = hls_runner_args(
         &HlsRunnerInvocation {
             input_port: 5555,
+            stream_kind: HlsStreamKind::Muxed,
+            source_audio_ordinal: 0,
             mode: DELIVERY_MODE_AUDIO_TRANSCODE,
             hw_accel: HARDWARE_ACCEL_KIND_NONE,
             vaapi_device: "/dev/dri/renderD128",
@@ -257,6 +261,8 @@ fn hls_runner_args_preserve_timestamps_hevc_tag_and_exact_segment_boundaries() {
     let final_seg_args = hls_runner_args(
         &HlsRunnerInvocation {
             input_port: 5555,
+            stream_kind: HlsStreamKind::Muxed,
+            source_audio_ordinal: 0,
             mode: DELIVERY_MODE_LOSSLESS_REMUX,
             hw_accel: HARDWARE_ACCEL_KIND_NONE,
             vaapi_device: "/dev/dri/renderD128",
@@ -286,6 +292,8 @@ fn hls_runner_args_preserve_timestamps_hevc_tag_and_exact_segment_boundaries() {
     let transcode_args = hls_runner_args(
         &HlsRunnerInvocation {
             input_port: 5555,
+            stream_kind: HlsStreamKind::Muxed,
+            source_audio_ordinal: 0,
             mode: DELIVERY_MODE_VIDEO_TRANSCODE,
             hw_accel: HARDWARE_ACCEL_KIND_NONE,
             vaapi_device: "/dev/dri/renderD128",
@@ -396,6 +404,8 @@ fn hls_runner_args_trims_gen0_aac_only_when_transcoding_audio() {
         hls_runner_args(
             &HlsRunnerInvocation {
                 input_port: 5555,
+                stream_kind: HlsStreamKind::Muxed,
+                source_audio_ordinal: 0,
                 mode,
                 hw_accel: HARDWARE_ACCEL_KIND_NONE,
                 vaapi_device: "/dev/dri/renderD128",
@@ -453,4 +463,206 @@ fn hls_runner_args_trims_gen0_aac_only_when_transcoding_audio() {
             );
         }
     }
+}
+
+#[test]
+fn hls_runner_args_builds_demuxed_video_and_audio_copy_or_transcode_commands() {
+    let dir = Path::new("/tmp/hls-multi-audio-test");
+
+    // Demuxed Video runner: maps only 0:V:0 with -an -sn -dn, no audio encoder flags, outputs seg_v_%05d.m4s.
+    let video_args = hls_runner_args(
+        &HlsRunnerInvocation {
+            input_port: 5555,
+            stream_kind: HlsStreamKind::Video,
+            source_audio_ordinal: 0,
+            mode: DELIVERY_MODE_AUDIO_TRANSCODE,
+            hw_accel: HARDWARE_ACCEL_KIND_NONE,
+            vaapi_device: "/dev/dri/renderD128",
+            source_video_codec: "hevc",
+            max_video_bitrate_kbps: None,
+            scale_height: None,
+            tone_map: false,
+            max_channels: 2,
+            start_position_seconds: 0.0,
+            seek_target_seconds: 0.0,
+            start_number: 0,
+            split_times: &[4.0, 8.0],
+            init_filename: "init_v.mp4",
+            playlist_filename: "gen_v_0.m3u8",
+            output_dir: dir,
+        },
+        None,
+    );
+    assert!(
+        video_args
+            .windows(5)
+            .any(|w| w == ["-map", "0:V:0", "-an", "-sn", "-dn"])
+    );
+    assert!(video_args.windows(2).any(|w| w == ["-c:v", "copy"]));
+    assert!(video_args.windows(2).any(|w| w == ["-tag:v", "hvc1"]));
+    assert!(!video_args.iter().any(|a| a == "-c:a" || a == "-af"));
+    assert_eq!(
+        video_args.last().map(String::as_str),
+        Some("/tmp/hls-multi-audio-test/seg_v_%05d.m4s")
+    );
+
+    // Demuxed Audio lossless copy at t=0: maps 0:a:2, no -ss, -copyts, -c:a copy.
+    let audio_copy_t0 = hls_runner_args(
+        &HlsRunnerInvocation {
+            input_port: 5555,
+            stream_kind: HlsStreamKind::Audio(1),
+            source_audio_ordinal: 2,
+            mode: DELIVERY_MODE_LOSSLESS_REMUX,
+            hw_accel: HARDWARE_ACCEL_KIND_NONE,
+            vaapi_device: "/dev/dri/renderD128",
+            source_video_codec: "hevc",
+            max_video_bitrate_kbps: None,
+            scale_height: None,
+            tone_map: false,
+            max_channels: 2,
+            start_position_seconds: 0.0,
+            seek_target_seconds: 0.0,
+            start_number: 0,
+            split_times: &[4.0, 8.0],
+            init_filename: "init_a1_gen_1.mp4",
+            playlist_filename: "gen_a1_1.m3u8",
+            output_dir: dir,
+        },
+        None,
+    );
+    assert!(!audio_copy_t0.iter().any(|a| a == "-ss"));
+    assert!(audio_copy_t0.iter().any(|a| a == "-copyts"));
+    assert!(
+        audio_copy_t0
+            .windows(5)
+            .any(|w| w == ["-map", "0:a:2", "-vn", "-sn", "-dn"])
+    );
+    assert!(audio_copy_t0.windows(2).any(|w| w == ["-c:a", "copy"]));
+    assert!(!audio_copy_t0.iter().any(|a| a == "-af" || a == "-tag:v"));
+    assert_eq!(
+        audio_copy_t0.last().map(String::as_str),
+        Some("/tmp/hls-multi-audio-test/seg_a1_%05d.m4s")
+    );
+
+    // Demuxed Audio lossless copy seek to 8.0s: pre-seek 7.9s before -i, post -ss 8.0 -output_ts_offset 8.0.
+    let audio_copy_seek = hls_runner_args(
+        &HlsRunnerInvocation {
+            input_port: 5555,
+            stream_kind: HlsStreamKind::Audio(1),
+            source_audio_ordinal: 2,
+            mode: DELIVERY_MODE_LOSSLESS_REMUX,
+            hw_accel: HARDWARE_ACCEL_KIND_NONE,
+            vaapi_device: "/dev/dri/renderD128",
+            source_video_codec: "hevc",
+            max_video_bitrate_kbps: None,
+            scale_height: None,
+            tone_map: false,
+            max_channels: 2,
+            start_position_seconds: 8.0,
+            seek_target_seconds: 8.5,
+            start_number: 2,
+            split_times: &[4.0],
+            init_filename: "init_a1_gen_2.mp4",
+            playlist_filename: "gen_a1_2.m3u8",
+            output_dir: dir,
+        },
+        None,
+    );
+    let i_pos = audio_copy_seek.iter().position(|a| a == "-i").unwrap();
+    let first_ss = audio_copy_seek.iter().position(|a| a == "-ss").unwrap();
+    assert!(first_ss < i_pos);
+    assert_eq!(audio_copy_seek[first_ss + 1], "7.900000");
+    assert!(audio_copy_seek[i_pos..].windows(6).any(|w| w
+        == [
+            "-ss",
+            "8.000000",
+            "-output_ts_offset",
+            "8.000000",
+            "-c:a",
+            "copy"
+        ]));
+
+    // Demuxed Audio transcode at t=0: -copyts, -af atrim=start=0.032, -c:a aac -b:a 192k -ac 2.
+    let audio_tc_t0 = hls_runner_args(
+        &HlsRunnerInvocation {
+            input_port: 5555,
+            stream_kind: HlsStreamKind::Audio(0),
+            source_audio_ordinal: 0,
+            mode: DELIVERY_MODE_AUDIO_TRANSCODE,
+            hw_accel: HARDWARE_ACCEL_KIND_VAAPI,
+            vaapi_device: "/dev/dri/renderD128",
+            source_video_codec: "hevc",
+            max_video_bitrate_kbps: None,
+            scale_height: None,
+            tone_map: false,
+            max_channels: 2,
+            start_position_seconds: 0.0,
+            seek_target_seconds: 0.0,
+            start_number: 0,
+            split_times: &[4.0, 8.0],
+            init_filename: "init_a0_gen_1.mp4",
+            playlist_filename: "gen_a0_1.m3u8",
+            output_dir: dir,
+        },
+        None,
+    );
+    assert!(
+        !audio_tc_t0
+            .iter()
+            .any(|a| a == "-vaapi_device" || a == "-ss")
+    );
+    assert!(audio_tc_t0.iter().any(|a| a == "-copyts"));
+    assert!(audio_tc_t0.windows(8).any(|w| {
+        w == [
+            "-af",
+            "atrim=start=0.032",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-ac",
+            "2",
+        ]
+    }));
+
+    // Demuxed Audio transcode seek to 8.0s (also works under VIDEO_TRANSCODE):
+    // -ss 8.0 before -i, -copyts after -i, no atrim, -c:a aac -b:a 192k.
+    let audio_tc_seek = hls_runner_args(
+        &HlsRunnerInvocation {
+            input_port: 5555,
+            stream_kind: HlsStreamKind::Audio(0),
+            source_audio_ordinal: 0,
+            mode: DELIVERY_MODE_VIDEO_TRANSCODE,
+            hw_accel: HARDWARE_ACCEL_KIND_VAAPI,
+            vaapi_device: "/dev/dri/renderD128",
+            source_video_codec: "hevc",
+            max_video_bitrate_kbps: Some(4000),
+            scale_height: Some(720),
+            tone_map: true,
+            max_channels: 0,
+            start_position_seconds: 8.0,
+            seek_target_seconds: 8.5,
+            start_number: 2,
+            split_times: &[4.0],
+            init_filename: "init_a0_gen_2.mp4",
+            playlist_filename: "gen_a0_2.m3u8",
+            output_dir: dir,
+        },
+        None,
+    );
+    let i_pos = audio_tc_seek.iter().position(|a| a == "-i").unwrap();
+    let ss_pos = audio_tc_seek.iter().position(|a| a == "-ss").unwrap();
+    assert!(ss_pos < i_pos);
+    assert_eq!(audio_tc_seek[ss_pos + 1], "8.000000");
+    assert!(
+        !audio_tc_seek
+            .iter()
+            .any(|a| a == "-vaapi_device" || a == "-af" || a == "-ac")
+    );
+    assert!(audio_tc_seek.iter().any(|a| a == "-copyts"));
+    assert!(
+        audio_tc_seek
+            .windows(4)
+            .any(|w| w == ["-c:a", "aac", "-b:a", "192k"])
+    );
 }

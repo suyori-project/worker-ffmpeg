@@ -7,7 +7,7 @@ use suyori_contracts::{
     },
 };
 
-use super::{Probe, Stream};
+use super::{MAX_HLS_AUDIO_TRACKS, Probe, Stream};
 use crate::{assets::is_font, plan::normalize_codec_name};
 
 impl Probe {
@@ -19,8 +19,9 @@ impl Probe {
 
     /// True only when this probe captured every fact required by `start()`
     /// without needing a second `Probe::source` call: video codec, dimensions,
-    /// and bit depth; audio codec and channel count; subtitle codec names; and
-    /// nonzero `extradata_size` for any font attachment streams.
+    /// and bit depth; audio codec and channel count for every exposed audio
+    /// track; subtitle codec names; and nonzero `extradata_size` for any font
+    /// attachment streams.
     pub(crate) fn is_complete_for_transform(&self) -> bool {
         let Ok(video) = self.video() else {
             return false;
@@ -28,17 +29,23 @@ impl Probe {
         if video.bit_depth().is_none() {
             return false;
         }
-        let Ok(audio) = self.audio() else {
-            return false;
-        };
-        if audio.channels == 0 {
-            return false;
+        let mut audio_seen = 0usize;
+        for s in &self.streams {
+            match s.codec_type.as_str() {
+                "audio" => {
+                    if audio_seen < MAX_HLS_AUDIO_TRACKS
+                        && (s.codec_name.is_empty() || s.channels == 0)
+                    {
+                        return false;
+                    }
+                    audio_seen += 1;
+                }
+                "subtitle" if s.codec_name.is_empty() => return false,
+                "attachment" if is_font(s) && s.extradata_size == 0 => return false,
+                _ => {}
+            }
         }
-        self.streams.iter().all(|s| match s.codec_type.as_str() {
-            "subtitle" => !s.codec_name.is_empty(),
-            "attachment" if is_font(s) => s.extradata_size > 0,
-            _ => true,
-        })
+        audio_seen > 0
     }
 
     pub(crate) fn metadata(&self) -> Result<ProbeMediaResponse, ConnectError> {

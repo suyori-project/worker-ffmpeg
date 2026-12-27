@@ -48,7 +48,32 @@ pub(super) fn verify_output(
     client: &ClientCapabilities,
     limits: &TransformPolicyLimits,
 ) -> Result<MediaStreamDescriptor, ConnectError> {
-    let mut output = produced.describe()?;
+    verify_output_with_audio(
+        produced,
+        None,
+        planned_mode,
+        media,
+        probed_source_hdr,
+        client,
+        limits,
+    )
+}
+
+/// Validate probed output bit-depth and HDR preservation constraints, using
+/// `audio_codec_override` when verifying a demuxed video-only fMP4 segment.
+pub(super) fn verify_output_with_audio(
+    produced: &Probe,
+    audio_codec_override: Option<&str>,
+    planned_mode: DeliveryMode,
+    media: &MediaStreamDescriptor,
+    probed_source_hdr: Option<HdrProfile>,
+    client: &ClientCapabilities,
+    limits: &TransformPolicyLimits,
+) -> Result<MediaStreamDescriptor, ConnectError> {
+    let mut output = match audio_codec_override {
+        Some(audio_codec) => produced.describe_video_with_audio(audio_codec)?,
+        None => produced.describe()?,
+    };
     let output_video = produced.video()?;
     let output_depth = output_video.bit_depth();
     if !accepts_depth(client, &output.video_codec, output_depth) {
