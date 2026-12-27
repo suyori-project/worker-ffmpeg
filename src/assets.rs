@@ -219,6 +219,13 @@ impl Extraction {
                 "copy".into(),
                 "-f".into(),
                 muxer.into(),
+            ]);
+            if muxer == "ass" {
+                // Flush ASS/SSA events immediately in demux order so late low
+                // ReadOrder cues do not stall progressive snapshots or resume Pass 1.
+                args.extend(["-ignore_readorder".into(), "1".into()]);
+            }
+            args.extend([
                 "-fs".into(),
                 (MAX_SUBTITLE_BYTES + 1).to_string(),
                 "-flush_packets".into(),

@@ -99,6 +99,11 @@ pub(crate) fn hls_runner_args(
     if spec.mode == DELIVERY_MODE_LOSSLESS_REMUX {
         args.extend(["-c:a".into(), "copy".into()]);
     } else {
+        if spec.start_number == 0 {
+            // Trim the first 32ms on gen_0 so AAC's -1024-sample priming frame
+            // lands at a non-negative tfdt while preserving -copyts A/V sync.
+            args.extend(["-af".into(), "atrim=start=0.032".into()]);
+        }
         args.extend(["-c:a".into(), "aac".into(), "-b:a".into(), "192k".into()]);
         if (1..=2).contains(&spec.max_channels) {
             args.extend(["-ac".into(), spec.max_channels.to_string()]);

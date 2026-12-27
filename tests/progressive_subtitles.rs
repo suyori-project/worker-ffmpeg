@@ -596,3 +596,451 @@ os.execvp("ffmpeg", ["ffmpeg", *args])
     http_task.abort();
     origin_task.abort();
 }
+
+fn generate_out_of_order_readorder_mkv(dir: &Path) -> (PathBuf, usize, usize) {
+    let ass = dir.join("ooo.ass");
+    // List t=30s cue FIRST (ReadOrder 0) and t=1s cue SECOND (ReadOrder 1).
+    // Matroska interleaves packets by timestamp, placing ReadOrder 1 near the
+    // front of the file and ReadOrder 0 near t=30s.
+    let ass_content = concat!(
+        "[Script Info]\n",
+        "ScriptType: v4.00+\n",
+        "PlayResX: 320\n",
+        "PlayResY: 180\n\n",
+        "[V4+ Styles]\n",
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n",
+        "Style: Default,Arial,18,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n\n",
+        "[Events]\n",
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n",
+        "Dialogue: 0,0:00:30.00,0:00:32.00,Default,,0,0,0,,Late ReadOrder zero cue\n",
+        "Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,Early ReadOrder one cue\n",
+    );
+    std::fs::write(&ass, ass_content).unwrap();
+
+    // 38s @ ~800kbps ensures pos(t=30s) sits well before the final 512 KiB tail
+    // block holding Matroska Cues so probe/keyframe tail reads do not stall.
+    let mkv = dir.join("ooo.mkv");
+    let status = StdCommand::new("ffmpeg")
+        .args([
+            "-nostdin",
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=duration=38:size=320x180:rate=24",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=38",
+            "-i",
+        ])
+        .arg(&ass)
+        .args([
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a:0",
+            "-map",
+            "2:s:0",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-b:v",
+            "800k",
+            "-maxrate",
+            "900k",
+            "-bufsize",
+            "1800k",
+            "-pix_fmt",
+            "yuv420p",
+            "-g",
+            "48",
+            "-keyint_min",
+            "48",
+            "-sc_threshold",
+            "0",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "64k",
+            "-c:s",
+            "copy",
+        ])
+        .arg(&mkv)
+        .status()
+        .unwrap();
+    assert!(status.success(), "failed to generate out-of-order MKV");
+
+    // Inspect muxed subtitle packets to verify ReadOrder inversion and byte offsets.
+    let out = StdCommand::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "s:0",
+            "-show_packets",
+            "-show_data",
+            "-of",
+            "json",
+        ])
+        .arg(&mkv)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "ffprobe subtitle packet check failed");
+    let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let packets = parsed["packets"].as_array().unwrap();
+    assert_eq!(packets.len(), 2, "expected 2 subtitle packets");
+    let pos_early: usize = packets[0]["pos"].as_str().unwrap().parse().unwrap();
+    let pos_late: usize = packets[1]["pos"].as_str().unwrap().parse().unwrap();
+    assert!(
+        packets[0]["data"].as_str().unwrap().contains("1,0,Default"),
+        "expected early packet to carry ReadOrder 1: {}",
+        packets[0]
+    );
+    assert!(
+        packets[1]["data"].as_str().unwrap().contains("0,0,Default"),
+        "expected late packet to carry ReadOrder 0: {}",
+        packets[1]
+    );
+    assert!(pos_early < pos_late);
+    (mkv, pos_early, pos_late)
+}
+
+async fn start_pausing_file_server(
+    bytes: Arc<Vec<u8>>,
+    pause_offset: usize,
+    release_rx: tokio::sync::watch::Receiver<bool>,
+) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let state = (bytes, pause_offset, release_rx);
+    let router = Router::new()
+        .route(
+            "/media/ooo.mkv",
+            get(
+                move |State((data, pause_at, release)): State<(
+                    Arc<Vec<u8>>,
+                    usize,
+                    tokio::sync::watch::Receiver<bool>,
+                )>,
+                      headers: HeaderMap| async move {
+                    let total = data.len() as u64;
+                    let (start, end, is_partial) = if let Some(range) =
+                        headers.get(header::RANGE).and_then(|v| v.to_str().ok())
+                        && let Some(spec) = range.strip_prefix("bytes=")
+                        && let Some((s, e)) = spec.split_once('-')
+                    {
+                        let s: usize = s.parse().unwrap_or(0);
+                        let e = if e.is_empty() {
+                            data.len() - 1
+                        } else {
+                            e.parse::<usize>()
+                                .unwrap_or(data.len() - 1)
+                                .min(data.len() - 1)
+                        };
+                        (s, e, true)
+                    } else {
+                        (0usize, data.len() - 1, false)
+                    };
+
+                    let content_len = (end - start + 1) as u64;
+                    let mut builder = Response::builder()
+                        .status(if is_partial {
+                            StatusCode::PARTIAL_CONTENT
+                        } else {
+                            StatusCode::OK
+                        })
+                        .header(header::ACCEPT_RANGES, "bytes")
+                        .header(header::CONTENT_LENGTH, content_len);
+                    if is_partial {
+                        builder = builder.header(
+                            header::CONTENT_RANGE,
+                            format!("bytes {start}-{end}/{total}"),
+                        );
+                    }
+
+                    // Requests entirely before or after `pause_at` (e.g. header/tail Cues)
+                    // return immediately; sequential reads crossing `pause_at` flush the
+                    // prefix immediately and block before sending `ReadOrder 0`.
+                    if end < pause_at || start >= pause_at {
+                        return builder
+                            .body(Body::from(data[start..=end].to_vec()))
+                            .unwrap();
+                    }
+
+                    let (tx, rx) = tokio::sync::mpsc::channel::<
+                        Result<suyori_plugin_sdk::axum::body::Bytes, std::io::Error>,
+                    >(8);
+                    tokio::spawn(async move {
+                        let mut cursor = start;
+                        while cursor < pause_at {
+                            let next = (cursor + 64 * 1024).min(pause_at);
+                            if tx
+                                .send(Ok(suyori_plugin_sdk::axum::body::Bytes::copy_from_slice(
+                                    &data[cursor..next],
+                                )))
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                            cursor = next;
+                        }
+                        let mut watch = release;
+                        let _ = watch.wait_for(|&released| released).await;
+                        while cursor <= end {
+                            let next = (cursor + 64 * 1024).min(end + 1);
+                            if tx
+                                .send(Ok(suyori_plugin_sdk::axum::body::Bytes::copy_from_slice(
+                                    &data[cursor..next],
+                                )))
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                            cursor = next;
+                        }
+                    });
+                    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+                        rx.recv().await.map(|item| (item, rx))
+                    });
+                    builder.body(Body::from_stream(stream)).unwrap()
+                },
+            ),
+        )
+        .with_state(state);
+    let handle = tokio::spawn(async move {
+        let _ = suyori_plugin_sdk::axum::serve(listener, router).await;
+    });
+    (format!("http://{addr}"), handle)
+}
+
+#[tokio::test]
+async fn out_of_order_readorder_ass_flushes_early_cue_before_eof_with_real_ffmpeg() {
+    if !has_real_ffmpeg() {
+        eprintln!("skipping real-ffmpeg out-of-order ReadOrder test: ffmpeg/ffprobe unavailable");
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let media_dir = temp.path().join("media");
+    std::fs::create_dir_all(&media_dir).unwrap();
+    let (mkv_path, pos_early, pos_late) = generate_out_of_order_readorder_mkv(&media_dir);
+    let bytes = Arc::new(std::fs::read(&mkv_path).unwrap());
+    let size_bytes = bytes.len() as u64;
+
+    // Pause strictly after ReadOrder 1 (and after seg_00000) and strictly before
+    // ReadOrder 0 at t=30s; verify tail Cues block lies strictly past pause_offset.
+    let pause_offset = pos_late.saturating_sub(4096);
+    let tail_block_start = ((bytes.len() - 1) / (512 * 1024)) * (512 * 1024);
+    assert!(
+        pause_offset > pos_early + 64 * 1024,
+        "pause_offset {pause_offset} too close to early cue {pos_early}"
+    );
+    assert!(
+        tail_block_start > pause_offset,
+        "tail block {tail_block_start} overlaps pause_offset {pause_offset} (len={size_bytes})"
+    );
+
+    let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+    let (origin, origin_task) =
+        start_pausing_file_server(Arc::clone(&bytes), pause_offset, release_rx).await;
+
+    let probe_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let placeholder_port = probe_listener.local_addr().unwrap().port();
+    drop(probe_listener);
+
+    let worker = WorkerFfmpegPlugin::try_new(WorkerFfmpegConfig {
+        public_base_url: format!("http://127.0.0.1:{placeholder_port}"),
+        media_relay_origin: origin.clone(),
+        work_dir: temp.path().join("work"),
+        ..Default::default()
+    })
+    .unwrap();
+    let (worker_base, http_task) = start_worker_http(&worker).await;
+    let client = test_client(worker.server().into_router());
+    let http = http_client();
+
+    let started = client
+        .start_transform_session(StartTransformSessionRequest {
+            source_stream: MessageField::some(MediaStreamDescriptor {
+                session_id: "src-ooo-readorder".into(),
+                delivery_mode: EnumValue::from(DeliveryMode::DELIVERY_MODE_DIRECT_STREAM),
+                stream_url: format!("{origin}/media/ooo.mkv"),
+                container: "mkv".into(),
+                video_codec: "h264".into(),
+                audio_codec: "aac".into(),
+                hdr_profile: EnumValue::from(HdrProfile::HDR_PROFILE_SDR),
+                width: 320,
+                height: 180,
+                size_bytes,
+                supports_byte_range: true,
+                ..Default::default()
+            }),
+            client: MessageField::some(ClientCapabilities {
+                client_id: "web-player".into(),
+                platform: "web".into(),
+                player_engine: "hlsjs".into(),
+                direct_containers: vec!["hls".into()],
+                video_codecs: vec!["h264".into()],
+                audio_codecs: vec!["aac".into()],
+                subtitle_formats: vec!["ass".into()],
+                max_bit_depth: 8,
+                max_height: 1080,
+                max_audio_channels: 2,
+                ..Default::default()
+            }),
+            limits: MessageField::some(TransformPolicyLimits {
+                allow_lossless_remux: true,
+                allow_audio_transcode: true,
+                allow_video_transcode: false,
+                preserve_ass_subtitles: true,
+                preserve_hdr_metadata: true,
+                ..Default::default()
+            }),
+            start_position_seconds: 0.0,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_view()
+        .to_owned_message();
+
+    let ass_url = started.embedded_subtitles[0]
+        .url
+        .as_deref()
+        .unwrap()
+        .replacen(
+            &format!("http://127.0.0.1:{placeholder_port}"),
+            &worker_base,
+            1,
+        );
+
+    // While the upstream stream is paused BEFORE t=30s (ReadOrder 0 not sent yet,
+    // no EOF), -ignore_readorder 1 MUST flush ReadOrder 1 into `.part` immediately!
+    let prog_resp = tokio::time::timeout(
+        Duration::from_secs(6),
+        http.get(&ass_url)
+            .header("X-Suyori-Subtitle-Progressive", "1")
+            .send(),
+    )
+    .await
+    .expect("progressive ASS stalled waiting for ReadOrder 0 / EOF")
+    .unwrap();
+    assert_eq!(prog_resp.status(), StatusCode::OK);
+    assert_eq!(
+        prog_resp
+            .headers()
+            .get("x-suyori-subtitle-complete")
+            .unwrap(),
+        "false"
+    );
+    let prog_etag = prog_resp
+        .headers()
+        .get(header::ETAG)
+        .expect("progressive ASS response missing ETag")
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let prog_body = prog_resp.text().await.unwrap();
+    assert!(
+        prog_body.contains("Early ReadOrder one cue"),
+        "expected early ReadOrder 1 cue before EOF:\n{prog_body}"
+    );
+    assert!(
+        !prog_body.contains("Late ReadOrder zero cue"),
+        "ReadOrder 0 tail was not released yet:\n{prog_body}"
+    );
+
+    // Conditional re-poll while paused returns 304 Not Modified with empty body.
+    let not_mod = http
+        .get(&ass_url)
+        .header("X-Suyori-Subtitle-Progressive", "1")
+        .header(header::IF_NONE_MATCH, &prog_etag)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(not_mod.status(), StatusCode::NOT_MODIFIED);
+    assert_eq!(
+        not_mod.headers().get(header::ETAG).unwrap(),
+        prog_etag.as_str()
+    );
+    assert_eq!(
+        not_mod.headers().get("x-suyori-subtitle-complete").unwrap(),
+        "false"
+    );
+    assert!(not_mod.bytes().await.unwrap().is_empty());
+
+    // Release the t=30s tail -> ReadOrder 0 flushes -> session publishes Complete ASS.
+    release_tx.send(true).unwrap();
+
+    let final_resp = tokio::time::timeout(
+        Duration::from_secs(10),
+        http.get(&ass_url)
+            .header(header::IF_NONE_MATCH, &prog_etag)
+            .send(),
+    )
+    .await
+    .expect("final ASS completion timed out")
+    .unwrap();
+    assert_eq!(final_resp.status(), StatusCode::OK);
+    assert_eq!(
+        final_resp
+            .headers()
+            .get("x-suyori-subtitle-complete")
+            .unwrap(),
+        "true"
+    );
+    let final_etag = final_resp
+        .headers()
+        .get(header::ETAG)
+        .expect("complete ASS response missing ETag")
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(final_etag, prog_etag);
+    let final_body = final_resp.text().await.unwrap();
+    assert!(
+        final_body.contains("Early ReadOrder one cue"),
+        "{final_body}"
+    );
+    assert!(
+        final_body.contains("Late ReadOrder zero cue"),
+        "{final_body}"
+    );
+
+    // Matching If-None-Match on Complete returns 304 + Complete: true.
+    let final_304 = http
+        .get(&ass_url)
+        .header(header::IF_NONE_MATCH, &final_etag)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(final_304.status(), StatusCode::NOT_MODIFIED);
+    assert_eq!(
+        final_304.headers().get(header::ETAG).unwrap(),
+        final_etag.as_str()
+    );
+    assert_eq!(
+        final_304
+            .headers()
+            .get("x-suyori-subtitle-complete")
+            .unwrap(),
+        "true"
+    );
+    assert!(final_304.bytes().await.unwrap().is_empty());
+
+    client
+        .stop_transform_session(StopTransformSessionRequest {
+            transform_session_id: started.transform_session_id,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    worker.shutdown().await;
+    http_task.abort();
+    origin_task.abort();
+}
