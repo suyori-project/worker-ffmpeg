@@ -325,3 +325,132 @@ fn hls_runner_args_preserve_timestamps_hevc_tag_and_exact_segment_boundaries() {
     );
     assert!(!transcode_args.iter().any(|a| a == "-tag:v"));
 }
+
+#[test]
+fn subtitle_commands_enable_ignore_readorder_for_ass_and_ssa_only() {
+    let probe = serde_json::from_value(json!({
+        "streams": [
+            {"index": 0, "codec_type": "video", "codec_name": "h264"},
+            {"index": 1, "codec_type": "audio", "codec_name": "aac"},
+            {"index": 2, "codec_type": "subtitle", "codec_name": "ass"},
+            {"index": 3, "codec_type": "subtitle", "codec_name": "ssa"},
+            {"index": 4, "codec_type": "subtitle", "codec_name": "webvtt"}
+        ]
+    }))
+    .unwrap();
+    let client = ClientCapabilities {
+        subtitle_formats: vec!["ass".into(), "ssa".into(), "webvtt".into()],
+        ..Default::default()
+    };
+    let budget = FontBudget {
+        max_fonts: DEFAULT_MAX_FONTS,
+        max_font_bytes: DEFAULT_MAX_FONT_BYTES,
+        max_font_total_bytes: DEFAULT_MAX_FONT_TOTAL_BYTES,
+    };
+    let assets = Extraction::plan(&probe, &client, OutputFormat::Mp4, true, &budget).unwrap();
+    let dir = Path::new("/tmp/sub-readorder-test");
+
+    let invocations = [
+        ("single-pass", subtitle_args(4242, dir, &assets)),
+        (
+            "pass1-below-threshold",
+            subtitle_pass1_args(4242, dir, &assets, 10.0),
+        ),
+        (
+            "resume-pass1",
+            subtitle_pass1_args(4242, dir, &assets, 35.0),
+        ),
+        (
+            "pass2-backfill",
+            subtitle_backfill_args(4242, dir, &assets, 35.0),
+        ),
+    ];
+
+    for (label, args) in invocations {
+        assert_eq!(
+            args.windows(5)
+                .filter(|w| *w == ["-f", "ass", "-ignore_readorder", "1", "-fs"])
+                .count(),
+            2,
+            "{label}: expected -ignore_readorder 1 right after -f ass for ASS and SSA tracks: {args:?}"
+        );
+        assert_eq!(
+            args.iter().filter(|a| *a == "-ignore_readorder").count(),
+            2,
+            "{label}: -ignore_readorder must not be passed for non-ASS muxers: {args:?}"
+        );
+        assert_eq!(
+            args.windows(3)
+                .filter(|w| *w == ["-f", "webvtt", "-fs"])
+                .count(),
+            1,
+            "{label}: expected WebVTT track without -ignore_readorder before -fs: {args:?}"
+        );
+    }
+}
+
+#[test]
+fn hls_runner_args_trims_gen0_aac_only_when_transcoding_audio() {
+    let dir = Path::new("/tmp/hls-tfdt-test");
+    let build = |mode: DeliveryMode, start_number: usize, start_pos: f64| {
+        hls_runner_args(
+            &HlsRunnerInvocation {
+                input_port: 5555,
+                mode,
+                hw_accel: HARDWARE_ACCEL_KIND_NONE,
+                vaapi_device: "/dev/dri/renderD128",
+                source_video_codec: "h264",
+                max_video_bitrate_kbps: None,
+                scale_height: None,
+                tone_map: false,
+                max_channels: 2,
+                start_position_seconds: start_pos,
+                seek_target_seconds: start_pos,
+                start_number,
+                split_times: &[4.0, 8.0],
+                init_filename: if start_number == 0 {
+                    "init.mp4"
+                } else {
+                    "init_gen_1.mp4"
+                },
+                playlist_filename: if start_number == 0 {
+                    "gen_0.m3u8"
+                } else {
+                    "gen_1.m3u8"
+                },
+                output_dir: dir,
+            },
+            None,
+        )
+    };
+
+    // gen_0 (start_number == 0) transcoding audio -> -af atrim=start=0.032 right before -c:a aac.
+    for mode in [DELIVERY_MODE_AUDIO_TRANSCODE, DELIVERY_MODE_VIDEO_TRANSCODE] {
+        let args = build(mode, 0, 0.0);
+        assert!(
+            args.windows(4)
+                .any(|w| w == ["-af", "atrim=start=0.032", "-c:a", "aac"]),
+            "expected gen_0 -af atrim=start=0.032 before -c:a aac for {mode:?}: {args:?}"
+        );
+    }
+
+    // gen_0 lossless remux -> omitted (audio is stream-copied).
+    let remux_gen0 = build(DELIVERY_MODE_LOSSLESS_REMUX, 0, 0.0);
+    assert!(!remux_gen0.iter().any(|a| a == "-af"));
+    assert!(!remux_gen0.iter().any(|a| a.contains("atrim")));
+
+    // Seek generations (start_number > 0) -> omitted across all modes.
+    for mode in [
+        DELIVERY_MODE_LOSSLESS_REMUX,
+        DELIVERY_MODE_AUDIO_TRANSCODE,
+        DELIVERY_MODE_VIDEO_TRANSCODE,
+    ] {
+        for (start_number, start_pos) in [(1, 4.0), (10, 40.0)] {
+            let args = build(mode, start_number, start_pos);
+            assert!(
+                !args.iter().any(|a| a == "-af" || a.contains("atrim")),
+                "unexpected atrim on seek gen {start_number} for {mode:?}: {args:?}"
+            );
+        }
+    }
+}

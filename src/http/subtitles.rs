@@ -2,6 +2,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use sha2::{Digest, Sha256};
 use suyori_plugin_sdk::axum::{
     body::Body,
     extract::Request,
@@ -13,8 +14,8 @@ use tokio::sync::watch;
 use tokio::time::timeout;
 
 use super::{
-    PROGRESSIVE_WAIT_LIMIT, WaitOutcome, apply_headers, retry_later, serve_static,
-    wait_for_completion_within,
+    PROGRESSIVE_WAIT_LIMIT, WaitOutcome, apply_headers, apply_security_cache_headers, retry_later,
+    serve_static, wait_for_completion_within,
 };
 use crate::{
     assets::{MAX_SUBTITLE_BYTES, extract_progressive_snapshot, staged_path_for},
@@ -138,13 +139,27 @@ async fn serve_complete_subtitle(
     path: PathBuf,
     mime: &'static str,
     expires: Instant,
-    request: Request,
+    mut request: Request,
 ) -> Result<Response, StatusCode> {
+    if Instant::now() >= expires {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    let etag = compute_file_etag(&path).await?;
+    let etag_value = HeaderValue::from_str(&etag).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if matches!(*request.method(), Method::GET | Method::HEAD)
+        && if_none_match_matches(request.headers(), &etag)
+    {
+        return build_not_modified_response(&etag_value, true);
+    }
+    if request.headers().contains_key(IF_NONE_MATCH) {
+        // RFC 9110 §13.1.3: ignore If-Modified-Since when If-None-Match is present.
+        request.headers_mut().remove(IF_MODIFIED_SINCE);
+    }
     let mut response = serve_static(path, mime, expires, request).await?;
     if response.status().is_success() {
-        response
-            .headers_mut()
-            .insert(HEADER_SUBTITLE_COMPLETE, HeaderValue::from_static("true"));
+        let headers = response.headers_mut();
+        headers.insert(ETAG, etag_value);
+        headers.insert(HEADER_SUBTITLE_COMPLETE, HeaderValue::from_static("true"));
     }
     Ok(response)
 }
@@ -158,6 +173,13 @@ fn build_progressive_response(
     if Instant::now() >= expires {
         return Err(StatusCode::NOT_FOUND);
     }
+    let etag = compute_bytes_etag("prog", &snapshot);
+    let etag_value = HeaderValue::from_str(&etag).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if matches!(*request.method(), Method::GET | Method::HEAD)
+        && if_none_match_matches(request.headers(), &etag)
+    {
+        return build_not_modified_response(&etag_value, false);
+    }
     let len = snapshot.len();
     let body = if request.method() == Method::HEAD {
         Body::empty()
@@ -170,8 +192,95 @@ fn build_progressive_response(
         .body(body)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     apply_headers(response.headers_mut(), mime);
-    response
-        .headers_mut()
-        .insert(HEADER_SUBTITLE_COMPLETE, HeaderValue::from_static("false"));
+    let headers = response.headers_mut();
+    headers.insert(ETAG, etag_value);
+    headers.insert(HEADER_SUBTITLE_COMPLETE, HeaderValue::from_static("false"));
     Ok(response)
+}
+
+fn build_not_modified_response(etag: &HeaderValue, complete: bool) -> Result<Response, StatusCode> {
+    let mut response = Response::builder()
+        .status(StatusCode::NOT_MODIFIED)
+        .body(Body::empty())
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let headers = response.headers_mut();
+    apply_security_cache_headers(headers);
+    headers.insert(ETAG, etag.clone());
+    headers.insert(
+        HEADER_SUBTITLE_COMPLETE,
+        HeaderValue::from_static(if complete { "true" } else { "false" }),
+    );
+    Ok(response)
+}
+
+fn format_etag(stage: &str, len: u64, digest: &[u8]) -> String {
+    let short = digest.get(..16).unwrap_or(digest);
+    format!("\"{stage}-{len}-{}\"", hex::encode(short))
+}
+
+fn compute_bytes_etag(stage: &str, bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    format_etag(stage, bytes.len() as u64, digest.as_slice())
+}
+
+async fn compute_file_etag(path: &Path) -> Result<String, StatusCode> {
+    let mut file = tokio::fs::File::open(path).await.map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            StatusCode::NOT_FOUND
+        } else {
+            StatusCode::INTERNAL_SERVER_ERROR
+        }
+    })?;
+    let mut hasher = Sha256::new();
+    let mut len = 0u64;
+    let mut buf = vec![0u8; 16 * 1024];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        if n == 0 {
+            break;
+        }
+        len = len.saturating_add(n as u64);
+        hasher.update(&buf[..n]);
+    }
+    Ok(format_etag("final", len, hasher.finalize().as_slice()))
+}
+
+fn strip_weak_prefix(tag: &str) -> Option<&str> {
+    let opaque = tag.strip_prefix("W/").unwrap_or(tag);
+    (opaque.len() >= 2 && opaque.starts_with('"') && opaque.ends_with('"')).then_some(opaque)
+}
+
+fn if_none_match_matches(headers: &HeaderMap, current_etag: &str) -> bool {
+    let Some(target) = strip_weak_prefix(current_etag) else {
+        return false;
+    };
+    for value in headers.get_all(IF_NONE_MATCH) {
+        let Ok(raw) = value.to_str() else {
+            continue;
+        };
+        if raw.trim() == "*" {
+            return true;
+        }
+        let mut in_quotes = false;
+        let mut start = 0usize;
+        for (idx, ch) in raw.char_indices() {
+            match ch {
+                '"' => in_quotes = !in_quotes,
+                ',' if !in_quotes => {
+                    if strip_weak_prefix(raw[start..idx].trim()) == Some(target) {
+                        return true;
+                    }
+                    start = idx + 1;
+                }
+                _ => {}
+            }
+        }
+        if !in_quotes && strip_weak_prefix(raw[start..].trim()) == Some(target) {
+            return true;
+        }
+    }
+    false
 }

@@ -128,11 +128,12 @@ impl WorkerFfmpegPlugin {
                 CorsLayer::new()
                     .allow_origin(Any)
                     .allow_methods([Method::GET, Method::HEAD])
-                    .allow_headers([RANGE, IF_RANGE, HEADER_SUBTITLE_PROGRESSIVE])
+                    .allow_headers([RANGE, IF_RANGE, IF_NONE_MATCH, HEADER_SUBTITLE_PROGRESSIVE])
                     .expose_headers([
                         ACCEPT_RANGES,
                         CONTENT_LENGTH,
                         CONTENT_RANGE,
+                        ETAG,
                         RETRY_AFTER,
                         HEADER_SUBTITLE_COMPLETE,
                     ]),
@@ -253,6 +254,10 @@ pub(super) fn retry_later() -> Response {
 
 pub(super) fn apply_headers(headers: &mut HeaderMap, mime: &'static str) {
     headers.insert(CONTENT_TYPE, HeaderValue::from_static(mime));
+    apply_security_cache_headers(headers);
+}
+
+pub(super) fn apply_security_cache_headers(headers: &mut HeaderMap) {
     headers.insert(CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
     headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     headers.insert(REFERRER_POLICY, HeaderValue::from_static("no-referrer"));

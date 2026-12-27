@@ -400,6 +400,15 @@ async fn real_ffmpeg_variable_gop_bframe_exact_hls_sync_across_all_modes_and_see
             0.0,
         ),
         (
+            "mkv-audio-transcode-t0",
+            "vargop_b3_opus.mkv",
+            "mkv",
+            "opus",
+            DeliveryMode::DELIVERY_MODE_AUDIO_TRANSCODE,
+            1080,
+            0.0,
+        ),
+        (
             "mkv-audio-transcode-resume",
             "vargop_b3_opus.mkv",
             "mkv",
@@ -528,6 +537,314 @@ async fn real_ffmpeg_variable_gop_bframe_exact_hls_sync_across_all_modes_and_see
             .await
             .unwrap();
         assert_eq!(init_bytes, init_after, "{label}: init.mp4 mutated");
+
+        client
+            .stop_transform_session(StopTransformSessionRequest {
+                transform_session_id: started.transform_session_id,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+    }
+
+    worker.shutdown().await;
+    http_task.abort();
+    origin_task.abort();
+}
+
+/// Parse ISO-BMFF child boxes in a slice, returning `(box_type, payload)` pairs.
+fn parse_bmff_children(data: &[u8]) -> Vec<([u8; 4], &[u8])> {
+    let mut out = Vec::new();
+    let mut offset = 0usize;
+    while offset + 8 <= data.len() {
+        let size32 = u32::from_be_bytes([
+            data[offset],
+            data[offset + 1],
+            data[offset + 2],
+            data[offset + 3],
+        ]);
+        let kind = [
+            data[offset + 4],
+            data[offset + 5],
+            data[offset + 6],
+            data[offset + 7],
+        ];
+        let (total, mut hdr) = match size32 {
+            0 => (data.len() - offset, 8usize),
+            1 => {
+                assert!(offset + 16 <= data.len(), "truncated 64-bit box header");
+                let size64 = u64::from_be_bytes(data[offset + 8..offset + 16].try_into().unwrap());
+                (usize::try_from(size64).unwrap(), 16usize)
+            }
+            n => (usize::try_from(n).unwrap(), 8usize),
+        };
+        if kind == *b"uuid" {
+            hdr += 16;
+        }
+        assert!(
+            total >= hdr && offset + total <= data.len(),
+            "invalid box bounds"
+        );
+        out.push((kind, &data[offset + hdr..offset + total]));
+        offset += total;
+    }
+    out
+}
+
+/// Extract `(track_id, base_media_decode_time)` from every `moof -> traf -> (tfhd, tfdt)`.
+fn extract_segment_tfdts(seg_bytes: &[u8]) -> Vec<(u32, u64)> {
+    let mut tfdts = Vec::new();
+    for (kind, payload) in parse_bmff_children(seg_bytes) {
+        if kind != *b"moof" {
+            continue;
+        }
+        for (moof_child, traf_payload) in parse_bmff_children(payload) {
+            if moof_child != *b"traf" {
+                continue;
+            }
+            let mut track_id = None;
+            let mut tfdt = None;
+            for (traf_child, child_payload) in parse_bmff_children(traf_payload) {
+                if traf_child == *b"tfhd" && child_payload.len() >= 8 {
+                    track_id = Some(u32::from_be_bytes(child_payload[4..8].try_into().unwrap()));
+                } else if traf_child == *b"tfdt" && !child_payload.is_empty() {
+                    let version = child_payload[0];
+                    let val = match version {
+                        0 if child_payload.len() >= 8 => {
+                            u64::from(u32::from_be_bytes(child_payload[4..8].try_into().unwrap()))
+                        }
+                        1 if child_payload.len() >= 12 => {
+                            u64::from_be_bytes(child_payload[4..12].try_into().unwrap())
+                        }
+                        _ => panic!(
+                            "unexpected tfdt version={version} len={}",
+                            child_payload.len()
+                        ),
+                    };
+                    tfdt = Some(val);
+                }
+            }
+            if let (Some(tid), Some(val)) = (track_id, tfdt) {
+                tfdts.push((tid, val));
+            }
+        }
+    }
+    tfdts
+}
+
+#[tokio::test]
+async fn real_ffmpeg_gen0_audio_transcode_has_strictly_non_negative_tfdt_on_both_tracks() {
+    if !has_real_ffmpeg() {
+        eprintln!("skipping real-ffmpeg gen_0 tfdt test: ffmpeg/ffprobe unavailable");
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let media_dir = temp.path().join("media");
+    std::fs::create_dir_all(&media_dir).unwrap();
+
+    // 16s H.264 (-bf 3) + Opus MKV so gen_0 runs AUDIO_TRANSCODE (video copy + AAC).
+    let mkv_opus = media_dir.join("gen0_opus.mkv");
+    run_ffmpeg(&[
+        "-v",
+        "error",
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=duration=16:size=320x180:rate=24",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:sample_rate=48000:duration=16",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        "-bf",
+        "3",
+        "-g",
+        "48",
+        "-keyint_min",
+        "48",
+        "-sc_threshold",
+        "0",
+        "-c:a",
+        "libopus",
+        "-b:a",
+        "64k",
+        mkv_opus.to_str().unwrap(),
+    ]);
+
+    let (origin, origin_task) = start_file_server(Arc::new(media_dir)).await;
+    let probe_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let fake_port = probe_listener.local_addr().unwrap().port();
+    drop(probe_listener);
+
+    let worker = WorkerFfmpegPlugin::try_new(WorkerFfmpegConfig {
+        public_base_url: format!("http://127.0.0.1:{fake_port}"),
+        media_relay_origin: origin.clone(),
+        max_concurrent_sessions: 2,
+        work_dir: temp.path().join("work"),
+        ..Default::default()
+    })
+    .unwrap();
+    let (worker_base, http_task) = start_worker_http(&worker).await;
+    let client = test_client(worker.server().into_router());
+    let http = http_client();
+    let rewrite =
+        |url: &str| url.replacen(&format!("http://127.0.0.1:{fake_port}"), &worker_base, 1);
+
+    let limits = TransformPolicyLimits {
+        allow_lossless_remux: true,
+        allow_audio_transcode: true,
+        allow_video_transcode: true,
+        preserve_ass_subtitles: true,
+        preserve_hdr_metadata: true,
+        ..Default::default()
+    };
+
+    for (label, expected_mode, max_height) in [
+        (
+            "audio-transcode-gen0",
+            DeliveryMode::DELIVERY_MODE_AUDIO_TRANSCODE,
+            1080u32,
+        ),
+        (
+            "video-transcode-gen0",
+            DeliveryMode::DELIVERY_MODE_VIDEO_TRANSCODE,
+            120u32,
+        ),
+    ] {
+        let started = client
+            .start_transform_session(StartTransformSessionRequest {
+                start_position_seconds: 0.0,
+                source_stream: MessageField::some(MediaStreamDescriptor {
+                    stream_url: format!("{origin}/media/gen0_opus.mkv"),
+                    container: "mkv".into(),
+                    video_codec: "h264".into(),
+                    audio_codec: "opus".into(),
+                    hdr_profile: EnumValue::from(HdrProfile::HDR_PROFILE_SDR),
+                    width: 320,
+                    height: 180,
+                    supports_byte_range: true,
+                    ..Default::default()
+                }),
+                client: MessageField::some(ClientCapabilities {
+                    client_id: "web-hls".into(),
+                    platform: "web".into(),
+                    player_engine: "hlsjs".into(),
+                    direct_containers: vec!["hls".into()],
+                    video_codecs: vec!["h264".into()],
+                    audio_codecs: vec!["aac".into()],
+                    subtitle_formats: vec!["ass".into()],
+                    max_bit_depth: 8,
+                    max_height,
+                    max_audio_channels: 2,
+                    ..Default::default()
+                }),
+                limits: MessageField::some(limits.clone()),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_view()
+            .to_owned_message();
+        assert_eq!(
+            started.active_mode.as_known(),
+            Some(expected_mode),
+            "{label}"
+        );
+
+        let m3u8_url = rewrite(&started.playlist_or_stream_url);
+        let base_url = m3u8_url.trim_end_matches("index.m3u8");
+        let m3u8 = http
+            .get(&m3u8_url)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let boundaries = parse_playlist_boundaries(&m3u8);
+        let init_bytes = http
+            .get(format!("{base_url}init.mp4"))
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        let seg0_bytes = http
+            .get(format!("{base_url}seg_00000.m4s"))
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+
+        let tfdts = extract_segment_tfdts(&seg0_bytes);
+        let track_ids: std::collections::HashSet<u32> = tfdts.iter().map(|(tid, _)| *tid).collect();
+        assert!(
+            track_ids.len() >= 2,
+            "{label}: expected tfdt boxes for both video and audio tracks, got {tfdts:?}"
+        );
+        for &(track_id, tfdt) in &tfdts {
+            assert!(
+                tfdt < (1u64 << 63),
+                "{label}: wrapped/negative tfdt on track {track_id}: {tfdt} (all={tfdts:?})"
+            );
+        }
+
+        // Verify exact A/V alignment on gen_0 (seg 0) and a seek generation (seg 2).
+        let (v_start, a_start, _first_pts) = probe_segment_timing(&init_bytes, &seg0_bytes);
+        assert!(
+            a_start >= 0.0,
+            "{label}: expected non-negative audio start_time on seg_00000, got {a_start}"
+        );
+        assert_segment_aligned(label, 0, boundaries[0], &init_bytes, &seg0_bytes);
+        assert!(
+            (v_start - a_start).abs() <= MAX_SYNC_DRIFT_SECS,
+            "{label}: seg_00000 A/V drift video={v_start} audio={a_start}"
+        );
+
+        let seg2_bytes = http
+            .get(format!("{base_url}seg_00002.m4s"))
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        let seg2_tfdts = extract_segment_tfdts(&seg2_bytes);
+        assert!(
+            seg2_tfdts
+                .iter()
+                .map(|(tid, _)| *tid)
+                .collect::<std::collections::HashSet<_>>()
+                .len()
+                >= 2,
+            "{label}: expected tfdt boxes for both video and audio tracks on seg_00002"
+        );
+        for &(track_id, tfdt) in &seg2_tfdts {
+            assert!(
+                tfdt < (1u64 << 63),
+                "{label}: wrapped/negative tfdt on seg_00002 track {track_id}: {tfdt}"
+            );
+        }
+        let (v2_start, a2_start, _v2_pts) = probe_segment_timing(&init_bytes, &seg2_bytes);
+        assert!(
+            (v2_start - boundaries[2]).abs() <= MAX_SYNC_DRIFT_SECS,
+            "{label}: seg_00002 video start {v2_start:.4}s drifted from boundary {:.4}s",
+            boundaries[2]
+        );
+        assert!(
+            (a2_start - boundaries[2]).abs() <= MAX_SYNC_DRIFT_SECS,
+            "{label}: seg_00002 audio start {a2_start:.4}s drifted from boundary {:.4}s",
+            boundaries[2]
+        );
 
         client
             .stop_transform_session(StopTransformSessionRequest {
